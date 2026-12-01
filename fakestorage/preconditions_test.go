@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"testing"
 
 	"cloud.google.com/go/storage"
@@ -226,6 +227,124 @@ func TestServerObjectComposePreconditions(t *testing.T) {
 			if _, err := destination.Attrs(ctx); err != nil {
 				t.Errorf("destination was not composed though its precondition held: %v", err)
 			}
+		})
+	})
+}
+
+func TestServerObjectReadPreconditions(t *testing.T) {
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "some-bucket"
+		const objectName = "read.txt"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
+		handle, generation := seedObject(t, server, bucketName, objectName)
+		attrs, err := handle.Attrs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := strconv.FormatInt(generation, 10)
+		other := strconv.FormatInt(generation+1, 10)
+		etag := attrs.Etag
+
+		paths := []struct {
+			name   string
+			method string
+			url    func(objectName string) string
+		}{
+			{"metadata", http.MethodGet, func(name string) string {
+				return server.URL() + "/storage/v1/b/" + bucketName + "/o/" + name
+			}},
+			{"media", http.MethodGet, func(name string) string {
+				return server.URL() + "/storage/v1/b/" + bucketName + "/o/" + name + "?alt=media"
+			}},
+			{"head", http.MethodHead, func(name string) string {
+				return server.URL() + "/storage/v1/b/" + bucketName + "/o/" + name
+			}},
+			{"download", http.MethodGet, func(name string) string {
+				return server.URL() + "/download/storage/v1/b/" + bucketName + "/o/" + name + "?alt=media"
+			}},
+			{"xml", http.MethodGet, func(name string) string {
+				return "https://storage.googleapis.com/" + bucketName + "/" + name
+			}},
+		}
+		read := func(t *testing.T, method, rawURL string, query url.Values, header http.Header) int {
+			t.Helper()
+			u, err := url.Parse(rawURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := u.Query()
+			for name, value := range query {
+				values[name] = value
+			}
+			u.RawQuery = values.Encode()
+			req, err := http.NewRequest(method, u.String(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, value := range header {
+				req.Header[name] = value
+			}
+			resp, err := server.HTTPClient().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+
+		tests := []struct {
+			name   string
+			query  url.Values
+			header http.Header
+			want   int
+		}{
+			{"no condition", nil, nil, http.StatusOK},
+			{"generation that matches", url.Values{"ifGenerationMatch": {current}}, nil, http.StatusOK},
+			{"generation that does not match", url.Values{"ifGenerationMatch": {other}}, nil, http.StatusPreconditionFailed},
+			{"object that must not exist", url.Values{"ifGenerationMatch": {"0"}}, nil, http.StatusPreconditionFailed},
+			{"generation that must not match but does", url.Values{"ifGenerationNotMatch": {current}}, nil, http.StatusNotModified},
+			{"generation that must not match and does not", url.Values{"ifGenerationNotMatch": {other}}, nil, http.StatusOK},
+			{"invalid generation", url.Values{"ifGenerationMatch": {"abc"}}, nil, http.StatusBadRequest},
+			{"xml header generation that matches", nil, http.Header{"X-Goog-If-Generation-Match": {current}}, http.StatusOK},
+			{"xml header generation that does not match", nil, http.Header{"X-Goog-If-Generation-Match": {other}}, http.StatusPreconditionFailed},
+			{"If-Match on the etag", nil, http.Header{"If-Match": {etag}}, http.StatusOK},
+			{"If-Match on the quoted etag", nil, http.Header{"If-Match": {`"` + etag + `"`}}, http.StatusOK},
+			{"If-Match on any etag", nil, http.Header{"If-Match": {"*"}}, http.StatusOK},
+			{"If-Match on another etag", nil, http.Header{"If-Match": {`"invalid_etag"`}}, http.StatusPreconditionFailed},
+			{"If-None-Match on the etag", nil, http.Header{"If-None-Match": {etag}}, http.StatusNotModified},
+			{"If-None-Match on the quoted etag", nil, http.Header{"If-None-Match": {`"` + etag + `"`}}, http.StatusNotModified},
+			{"If-None-Match on a list holding the etag", nil, http.Header{"If-None-Match": {`"invalid_etag", "` + etag + `"`}}, http.StatusNotModified},
+			{"If-None-Match on another etag", nil, http.Header{"If-None-Match": {`"invalid_etag"`}}, http.StatusOK},
+		}
+		for _, path := range paths {
+			t.Run(path.name, func(t *testing.T) {
+				for _, test := range tests {
+					t.Run(test.name, func(t *testing.T) {
+						if got := read(t, path.method, path.url(objectName), test.query, test.header); got != test.want {
+							t.Errorf("wrong status\nwant %d\ngot  %d", test.want, got)
+						}
+					})
+				}
+
+				t.Run("missing object", func(t *testing.T) {
+					query := url.Values{"ifGenerationNotMatch": {current}}
+					header := http.Header{"If-Match": {etag}}
+					if got := read(t, path.method, path.url("missing.txt"), query, header); got != http.StatusNotFound {
+						t.Errorf("wrong status\nwant %d\ngot  %d", http.StatusNotFound, got)
+					}
+				})
+			})
+		}
+
+		t.Run("go client reader", func(t *testing.T) {
+			ctx := context.Background()
+			_, err := handle.If(storage.Conditions{GenerationMatch: generation + 1}).NewReader(ctx)
+			assertPreconditionFailed(t, err)
+			reader, err := handle.If(storage.Conditions{GenerationMatch: generation}).NewReader(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader.Close()
 		})
 	})
 }
