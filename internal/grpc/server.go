@@ -57,10 +57,16 @@ func (g *Server) InsertBucket(ctx context.Context, req *pb.InsertBucketRequest) 
 }
 
 func (g *Server) UpdateBucket(ctx context.Context, req *pb.UpdateBucketRequest) (*pb.Bucket, error) {
+	bucket, err := g.backend.GetBucket(req.Bucket)
+	if err != nil {
+		return nil, err
+	}
 	updatedBucketAttrs := backend.BucketAttrs{
 		DefaultEventBasedHold: req.Metadata.DefaultEventBasedHold,
+		VersioningEnabled:     bucket.VersioningEnabled,
+		Labels:                bucket.Labels,
 	}
-	err := g.backend.UpdateBucket(req.Bucket, updatedBucketAttrs)
+	err = g.backend.UpdateBucket(req.Bucket, updatedBucketAttrs)
 	return &pb.Bucket{}, err
 }
 

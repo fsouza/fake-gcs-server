@@ -56,6 +56,7 @@ type bucketResponse struct {
 	Etag                  string            `json:"etag"`
 	LocationType          string            `json:"locationType"`
 	SelfLink              string            `json:"selfLink,omitempty"`
+	Labels                map[string]string `json:"labels,omitempty"`
 }
 
 type bucketVersioning struct {
@@ -78,6 +79,7 @@ func newBucketResponse(bucket backend.Bucket, location string, externalURL strin
 		Etag:                  "RVRhZw==",
 		LocationType:          "region",
 		SelfLink:              fmt.Sprintf("%s/storage/v1/b/%s", externalURL, url.PathEscape(bucket.Name)),
+		Labels:                bucket.Labels,
 	}
 }
 
