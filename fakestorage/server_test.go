@@ -1159,6 +1159,81 @@ func TestServerBatchRequest(t *testing.T) {
 	}
 }
 
+// TestServerBatchRequestBodylessParts covers clients (such as Apache OpenDAL)
+// that send body-less embedded requests. The empty line that ends the
+// embedded header section is immediately followed by the boundary, whose
+// leading CRLF belongs to the delimiter, so the part content arrives with no
+// blank line after its headers. GCS accepts this, so the emulator should too.
+func TestServerBatchRequestBodylessParts(t *testing.T) {
+	objects := []Object{
+		{
+			ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: "files/txt/text-01.txt"},
+			Content:     []byte("something1"),
+		},
+		{
+			ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: "files/txt/text-02.txt"},
+			Content:     []byte("something2"),
+		},
+	}
+
+	server, err := NewServerWithOptions(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.backend.CreateBucket("some-bucket", backend.BucketAttrs{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range objects {
+		if err := createObjectAction(obj)(server.Client()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	body := "--batch\r\n" +
+		"content-type: application/http\r\n" +
+		"content-transfer-encoding: binary\r\n" +
+		"content-id: 0\r\n" +
+		"\r\n" +
+		"DELETE /storage/v1/b/some-bucket/o/files%2Ftxt%2Ftext-01.txt HTTP/1.1\r\n" +
+		"\r\n" +
+		"--batch\r\n" +
+		"content-type: application/http\r\n" +
+		"content-transfer-encoding: binary\r\n" +
+		"content-id: 1\r\n" +
+		"\r\n" +
+		"DELETE /storage/v1/b/some-bucket/o/files%2Ftxt%2Ftext-02.txt HTTP/1.1\r\n" +
+		"accept: application/json\r\n" +
+		"\r\n" +
+		"--batch--\r\n"
+
+	req, err := http.NewRequest(http.MethodPost, "https://127.0.0.1/batch/storage/v1", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "multipart/mixed; boundary=batch")
+	resp, err := server.HTTPClient().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wrong status returned\nwant %d\ngot  %d", http.StatusOK, resp.StatusCode)
+	}
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(respBody), "400 Bad Request") {
+		t.Errorf("embedded requests were rejected:\n%s", respBody)
+	}
+
+	it := server.Client().Bucket("some-bucket").Objects(context.Background(), nil)
+	if _, err := it.Next(); err != iterator.Done {
+		t.Errorf("objects didn't get deleted by batch call")
+	}
+}
+
 type fakeEventFields struct {
 	BucketName string
 	Name       string

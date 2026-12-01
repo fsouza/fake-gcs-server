@@ -563,6 +563,15 @@ func (s *Server) handleBatchCall(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// The CRLF preceding a multipart boundary belongs to the delimiter
+		// (RFC 2046 section 5.1.1), so a body-less embedded request whose
+		// header section ends right before the boundary arrives without
+		// its terminating empty line. GCS accepts such requests; restore
+		// the missing line so http.ReadRequest doesn't fail with EOF.
+		if !bytes.Contains(content, []byte("\r\n\r\n")) {
+			content = append(content, "\r\n"...)
+		}
+
 		partRequest, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(content)))
 		if err != nil {
 			http.Error(partResponseWriter, "unable to process request", http.StatusBadRequest)
