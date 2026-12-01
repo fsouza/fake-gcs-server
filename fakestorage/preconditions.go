@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/fsouza/fake-gcs-server/internal/backend"
 )
@@ -110,4 +111,55 @@ func (s *Server) checkPreconditions(r *http.Request, bucketName, objectName stri
 		return &response
 	}
 	return nil
+}
+
+// checkReadPreconditions answers the conditions a read names against obj, the
+// object it found: the ifGenerationMatch family, the x-goog-if-*-match headers
+// the XML API takes in their place, and If-Match and If-None-Match on the
+// object's ETag. It returns nil when they all hold and the response to send
+// when one does not: 412 for a match that fails, 304 for a not-match that does.
+func checkReadPreconditions(r *http.Request, obj StreamingObject) *jsonResponse {
+	query := r.URL.Query()
+	for param, header := range map[string]string{
+		"ifGenerationMatch":     "X-Goog-If-Generation-Match",
+		"ifMetagenerationMatch": "X-Goog-If-Metageneration-Match",
+	} {
+		if value := r.Header.Get(header); value != "" && !query.Has(param) {
+			query.Set(param, value)
+		}
+	}
+	conditions, err := parsePreconditions(query, "")
+	if err != nil {
+		return &jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
+	match := preconditions{
+		ifGenerationMatch:     conditions.ifGenerationMatch,
+		ifMetagenerationMatch: conditions.ifMetagenerationMatch,
+	}
+	ifMatch := r.Header.Get("If-Match")
+	if !match.ConditionsMet(obj.Generation) || (ifMatch != "" && !etagListed(ifMatch, obj.Etag)) {
+		response := errToJsonResponse(backend.PreConditionFailed)
+		return &response
+	}
+	notMatch := preconditions{
+		ifGenerationNotMatch:     conditions.ifGenerationNotMatch,
+		ifMetagenerationNotMatch: conditions.ifMetagenerationNotMatch,
+	}
+	if !notMatch.ConditionsMet(obj.Generation) || etagListed(r.Header.Get("If-None-Match"), obj.Etag) {
+		return &jsonResponse{status: http.StatusNotModified}
+	}
+	return nil
+}
+
+// etagListed reports whether an If-Match or If-None-Match header names etag.
+// The JSON API hands ETags out bare and the XML API quoted, so quotes don't
+// count.
+func etagListed(header, etag string) bool {
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.Trim(strings.TrimSpace(candidate), `"`)
+		if candidate == "*" || (candidate != "" && candidate == etag) {
+			return true
+		}
+	}
+	return false
 }

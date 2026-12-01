@@ -814,6 +814,9 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request) {
 				errorMessage: errMessage,
 			}
 		}
+		if response := checkReadPreconditions(r, obj); response != nil {
+			return *response
+		}
 		header := make(http.Header)
 		header.Set("Accept-Ranges", "bytes")
 		return jsonResponse{
@@ -1099,6 +1102,11 @@ func (s *Server) downloadObject(w http.ResponseWriter, r *http.Request) {
 			message = err.Error()
 		}
 		http.Error(w, message, statusCode)
+		return
+	}
+	if response := checkReadPreconditions(r, obj); response != nil {
+		status := response.getStatus()
+		http.Error(w, response.getErrorMessage(status), status)
 		return
 	}
 
