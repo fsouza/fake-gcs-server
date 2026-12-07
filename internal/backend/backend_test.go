@@ -537,6 +537,172 @@ func TestBucketListReportsAttrs(t *testing.T) {
 	})
 }
 
+type generationMatchCondition int64
+
+func (c generationMatchCondition) ConditionsMet(activeGeneration int64) bool {
+	return activeGeneration == int64(c)
+}
+
+func TestMoveObject(t *testing.T) {
+	const bucketName = "move-bucket"
+	content := []byte("moved payload")
+	acl := []storage.ACLRule{{Entity: storage.AllUsers, Role: storage.RoleReader}}
+
+	testForStorageBackends(t, func(t *testing.T, storageBackend Storage) {
+		noError(t, storageBackend.CreateBucket(bucketName, BucketAttrs{}))
+
+		src, err := storageBackend.CreateObject(Object{
+			ObjectAttrs: ObjectAttrs{
+				BucketName:  bucketName,
+				Name:        "dir/source.txt",
+				ContentType: "text/plain",
+				Metadata:    map[string]string{"k": "v"},
+				ACL:         acl,
+			},
+			Content: content,
+		}.StreamingObject(), NoConditions{})
+		noError(t, err)
+		srcGen := src.Generation
+		src.Close()
+
+		// Non-existent bucket / source
+		_, err = storageBackend.MoveObject("no-such-bucket", "dir/source.txt", "dest.txt", NoConditions{}, NoConditions{})
+		if err != BucketNotFound {
+			t.Fatalf("expected BucketNotFound, got %v", err)
+		}
+		_, err = storageBackend.MoveObject(bucketName, "no-such-object", "dest.txt", NoConditions{}, NoConditions{})
+		if err != ObjectNotFound {
+			t.Fatalf("expected ObjectNotFound, got %v", err)
+		}
+
+		// Failed source precondition leaves source untouched
+		_, err = storageBackend.MoveObject(bucketName, "dir/source.txt", "nested/dest.txt", generationMatchCondition(srcGen+1), NoConditions{})
+		if err != PreConditionFailed {
+			t.Fatalf("expected PreConditionFailed on source, got %v", err)
+		}
+
+		// Successful move into a nested path
+		res, err := storageBackend.MoveObject(bucketName, "dir/source.txt", "nested/dest.txt", generationMatchCondition(srcGen), generationMatchCondition(0))
+		noError(t, err)
+		defer res.Object.Close()
+
+		if res.ReplacedDest != nil {
+			t.Errorf("expected nil ReplacedDest, got %+v", res.ReplacedDest)
+		}
+		if res.Source.Name != "dir/source.txt" || res.Source.Generation != srcGen {
+			t.Errorf("unexpected source attrs: %+v", res.Source)
+		}
+		if res.Object.Name != "nested/dest.txt" {
+			t.Errorf("wrong destination name: want %q, got %q", "nested/dest.txt", res.Object.Name)
+		}
+		if res.Object.Generation <= srcGen {
+			t.Errorf("expected new generation > %d, got %d", srcGen, res.Object.Generation)
+		}
+		if res.Object.ContentType != "text/plain" || res.Object.Metadata["k"] != "v" || !reflect.DeepEqual(res.Object.ACL, acl) {
+			t.Errorf("metadata/ACL not preserved: %+v", res.Object.ObjectAttrs)
+		}
+		gotContent, err := io.ReadAll(res.Object.Content)
+		noError(t, err)
+		if !bytes.Equal(gotContent, content) {
+			t.Errorf("wrong content: want %q, got %q", content, gotContent)
+		}
+
+		// Source no longer exists
+		if _, err := storageBackend.GetObject(bucketName, "dir/source.txt"); err == nil {
+			t.Error("expected source object to be deleted after move")
+		}
+
+		// Overwrite existing destination object
+		other, err := storageBackend.CreateObject(Object{
+			ObjectAttrs: ObjectAttrs{
+				BucketName:  bucketName,
+				Name:        "other.txt",
+				ContentType: "application/octet-stream",
+			},
+			Content: []byte("replacement"),
+		}.StreamingObject(), NoConditions{})
+		noError(t, err)
+		other.Close()
+
+		// Precondition requiring destination absent must fail
+		_, err = storageBackend.MoveObject(bucketName, "other.txt", "nested/dest.txt", NoConditions{}, generationMatchCondition(0))
+		if err != PreConditionFailed {
+			t.Fatalf("expected PreConditionFailed on destination, got %v", err)
+		}
+
+		// Unconditional move overwrites destination
+		destGenBefore := res.Object.Generation
+		res2, err := storageBackend.MoveObject(bucketName, "other.txt", "nested/dest.txt", NoConditions{}, NoConditions{})
+		noError(t, err)
+		defer res2.Object.Close()
+
+		if res2.ReplacedDest == nil || res2.ReplacedDest.Generation != destGenBefore {
+			t.Errorf("expected ReplacedDest with generation %d, got %+v", destGenBefore, res2.ReplacedDest)
+		}
+		if res2.Object.Generation <= destGenBefore {
+			t.Errorf("expected new generation > %d, got %d", destGenBefore, res2.Object.Generation)
+		}
+		gotContent2, err := io.ReadAll(res2.Object.Content)
+		noError(t, err)
+		if !bytes.Equal(gotContent2, []byte("replacement")) {
+			t.Errorf("wrong overwritten content: want %q, got %q", "replacement", gotContent2)
+		}
+		if _, err := storageBackend.GetObject(bucketName, "other.txt"); err == nil {
+			t.Error("expected overwritten move source to be deleted")
+		}
+	})
+}
+
+func TestMoveObjectVersioning(t *testing.T) {
+	storageBackend, err := NewStorageMemory(nil)
+	noError(t, err)
+
+	const bucketName = "versioned-move-bucket"
+	noError(t, storageBackend.CreateBucket(bucketName, BucketAttrs{VersioningEnabled: true}))
+
+	src, err := storageBackend.CreateObject(Object{
+		ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "src.txt"},
+		Content:     []byte("src-v1"),
+	}.StreamingObject(), NoConditions{})
+	noError(t, err)
+	srcGen := src.Generation
+	src.Close()
+
+	dst, err := storageBackend.CreateObject(Object{
+		ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "dst.txt"},
+		Content:     []byte("dst-v1"),
+	}.StreamingObject(), NoConditions{})
+	noError(t, err)
+	dstGen := dst.Generation
+	dst.Close()
+
+	res, err := storageBackend.MoveObject(bucketName, "src.txt", "dst.txt", NoConditions{}, NoConditions{})
+	noError(t, err)
+	defer res.Object.Close()
+
+	// Live list should contain only dst.txt at the new generation
+	live, err := storageBackend.ListObjects(bucketName, "", false)
+	noError(t, err)
+	if len(live) != 1 || live[0].Name != "dst.txt" || live[0].Generation != res.Object.Generation {
+		t.Fatalf("unexpected live objects: %+v", live)
+	}
+
+	// Versioned list should include archived src.txt and archived dst.txt
+	all, err := storageBackend.ListObjects(bucketName, "", true)
+	noError(t, err)
+	if len(all) != 3 {
+		t.Fatalf("expected 3 object versions (1 live + 2 archived), got %d: %+v", len(all), all)
+	}
+
+	archivedSrc, err := storageBackend.GetObjectWithGeneration(bucketName, "src.txt", srcGen)
+	noError(t, err)
+	archivedSrc.Close()
+
+	archivedDst, err := storageBackend.GetObjectWithGeneration(bucketName, "dst.txt", dstGen)
+	noError(t, err)
+	archivedDst.Close()
+}
+
 func compareStreamingObjects(o1, o2 StreamingObject) error {
 	if o1.BucketName != o2.BucketName {
 		return fmt.Errorf("bucket name differs:\nmain %q\narg  %q", o1.BucketName, o2.BucketName)

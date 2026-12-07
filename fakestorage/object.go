@@ -774,6 +774,24 @@ func (s *Server) xmlListObjects(r *http.Request) xmlResponse {
 	}
 }
 
+func parseProjection(r *http.Request) (storage.Projection, *jsonResponse) {
+	projection := storage.ProjectionNoACL
+	if r.URL.Query().Has("projection") {
+		switch value := strings.ToLower(r.URL.Query().Get("projection")); value {
+		case "full":
+			projection = storage.ProjectionFull
+		case "noacl":
+			projection = storage.ProjectionNoACL
+		default:
+			return projection, &jsonResponse{
+				status:       http.StatusBadRequest,
+				errorMessage: fmt.Sprintf("invalid projection: %q", value),
+			}
+		}
+	}
+	return projection, nil
+}
+
 func (s *Server) getObject(w http.ResponseWriter, r *http.Request) {
 	if alt := r.URL.Query().Get("alt"); alt == "media" || r.Method == http.MethodHead {
 		s.downloadObject(w, r)
@@ -783,19 +801,9 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request) {
 	handler := jsonToHTTPHandler(func(r *http.Request) jsonResponse {
 		vars := unescapeMuxVars(mux.Vars(r))
 
-		projection := storage.ProjectionNoACL
-		if r.URL.Query().Has("projection") {
-			switch value := strings.ToLower(r.URL.Query().Get("projection")); value {
-			case "full":
-				projection = storage.ProjectionFull
-			case "noacl":
-				projection = storage.ProjectionNoACL
-			default:
-				return jsonResponse{
-					status:       http.StatusBadRequest,
-					errorMessage: fmt.Sprintf("invalid projection: %q", value),
-				}
-			}
+		projection, errResp := parseProjection(r)
+		if errResp != nil {
+			return *errResp
 		}
 
 		obj, err := s.objectWithGenerationOnValidGeneration(vars["bucketName"], vars["objectName"], r.FormValue("generation"))
@@ -1083,6 +1091,85 @@ func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 		return jsonResponse{data: newObjectResponse(created.ObjectAttrs, urlhelper.GetBaseURL(r))}
 	}
 	return jsonResponse{data: newObjectRewriteResponse(created.ObjectAttrs, urlhelper.GetBaseURL(r))}
+}
+
+func (s *Server) moveObject(r *http.Request) jsonResponse {
+	vars := unescapeMuxVars(mux.Vars(r))
+	bucketName := vars["bucketName"]
+	sourceObject := vars["sourceObject"]
+	destinationObject := vars["destinationObject"]
+
+	projection, errResp := parseProjection(r)
+	if errResp != nil {
+		return *errResp
+	}
+
+	if sourceObject == destinationObject {
+		return jsonResponse{
+			status:       http.StatusBadRequest,
+			errorMessage: "Source and destination object names must be different.",
+		}
+	}
+
+	sourceConditions, err := parsePreconditions(r.URL.Query(), "Source")
+	if err != nil {
+		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
+	}
+	if err := sourceConditions.validateExclusive("Source"); err != nil {
+		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
+	}
+
+	destinationConditions, err := parsePreconditions(r.URL.Query(), "")
+	if err != nil {
+		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
+	}
+	if err := destinationConditions.validateExclusive(""); err != nil {
+		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
+	}
+
+	res, err := s.backend.MoveObject(bucketName, sourceObject, destinationObject, sourceConditions, destinationConditions)
+	if err != nil {
+		if errors.Is(err, backend.BucketNotFound) || errors.Is(err, backend.ObjectNotFound) {
+			return jsonResponse{status: http.StatusNotFound}
+		}
+		return errToJsonResponse(err)
+	}
+	defer res.Object.Close()
+
+	bucket, _ := s.backend.GetBucket(bucketName)
+
+	var newObjEventAttr map[string]string
+	if res.ReplacedDest != nil {
+		newObjEventAttr = map[string]string{
+			"overwroteGeneration": strconv.FormatInt(res.ReplacedDest.Generation, 10),
+		}
+		oldObjEventAttr := map[string]string{
+			"overwrittenByGeneration": strconv.FormatInt(res.Object.Generation, 10),
+		}
+		replacedObj := backend.StreamingObject{
+			ObjectAttrs: *res.ReplacedDest,
+			Content:     noopSeekCloser{bytes.NewReader(nil)},
+		}
+		if bucket.VersioningEnabled {
+			s.triggerEvent(&replacedObj, notification.EventArchive, oldObjEventAttr)
+		} else {
+			s.triggerEvent(&replacedObj, notification.EventDelete, oldObjEventAttr)
+		}
+	}
+	s.triggerEvent(&res.Object, notification.EventFinalize, newObjEventAttr)
+
+	sourceObj := backend.StreamingObject{
+		ObjectAttrs: res.Source,
+		Content:     noopSeekCloser{bytes.NewReader(nil)},
+	}
+	if bucket.VersioningEnabled {
+		s.triggerEvent(&sourceObj, notification.EventArchive, nil)
+	} else {
+		s.triggerEvent(&sourceObj, notification.EventDelete, nil)
+	}
+
+	movedObj := fromBackendObjects([]backend.StreamingObject{res.Object})[0]
+	return jsonResponse{data: newProjectedObjectResponse(movedObj.ObjectAttrs, urlhelper.GetBaseURL(r), projection)}
 }
 
 func (s *Server) downloadObject(w http.ResponseWriter, r *http.Request) {

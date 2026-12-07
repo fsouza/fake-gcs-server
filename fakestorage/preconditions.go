@@ -88,6 +88,18 @@ func parsePreconditions(query url.Values, prefix string) (preconditions, error) 
 	return result, nil
 }
 
+// validateExclusive rejects mutually exclusive condition pairs (such as
+// setting both ifGenerationMatch and ifGenerationNotMatch on the same target).
+func (p preconditions) validateExclusive(prefix string) error {
+	if p.ifGenerationMatch != nil && p.ifGenerationNotMatch != nil {
+		return fmt.Errorf("if%sGenerationMatch and if%sGenerationNotMatch are mutually exclusive", prefix, prefix)
+	}
+	if p.ifMetagenerationMatch != nil && p.ifMetagenerationNotMatch != nil {
+		return fmt.Errorf("if%sMetagenerationMatch and if%sMetagenerationNotMatch are mutually exclusive", prefix, prefix)
+	}
+	return nil
+}
+
 // checkPreconditions answers the conditions a request names against the live
 // object at bucketName/objectName, one that is not there counting as
 // generation zero. It returns nil when they all hold and the response to send

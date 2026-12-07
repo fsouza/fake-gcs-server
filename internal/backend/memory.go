@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +86,16 @@ func getNewGenerationIfZero(generation int64) int64 {
 		return time.Now().UnixNano() / 1000
 	}
 	return generation
+}
+
+func nextGeneration(existing ...int64) int64 {
+	gen := time.Now().UnixNano() / 1000
+	for _, g := range existing {
+		if gen <= g {
+			gen = g + 1
+		}
+	}
+	return gen
 }
 
 // deleteObject removes the named object, archiving it where the bucket keeps
@@ -403,6 +415,66 @@ func (s *storageMemory) UpdateObject(bucketName, objectName string, attrsToUpdat
 	obj.patch(attrsToUpdate)
 	s.CreateObject(obj, NoConditions{})
 	return obj, nil
+}
+
+func (s *storageMemory) MoveObject(bucketName, sourceObject, destinationObject string, sourceConditions, destinationConditions Conditions) (MoveResult, error) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	bucketInMemory, err := s.getBucketInMemory(bucketName)
+	if err != nil {
+		return MoveResult{}, BucketNotFound
+	}
+
+	wantedSrc := Object{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: sourceObject}}
+	srcIndex := findObject(wantedSrc, bucketInMemory.activeObjects, false)
+	if srcIndex < 0 {
+		return MoveResult{}, ObjectNotFound
+	}
+	srcObj := bucketInMemory.activeObjects[srcIndex]
+	if !sourceConditions.ConditionsMet(srcObj.Generation) {
+		return MoveResult{}, PreConditionFailed
+	}
+
+	wantedDst := Object{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: destinationObject}}
+	dstIndex := findObject(wantedDst, bucketInMemory.activeObjects, false)
+	var currentDstGeneration int64
+	if dstIndex >= 0 {
+		currentDstGeneration = bucketInMemory.activeObjects[dstIndex].Generation
+	}
+	if !destinationConditions.ConditionsMet(currentDstGeneration) {
+		return MoveResult{}, PreConditionFailed
+	}
+
+	var replacedDest *ObjectAttrs
+	if dstIndex >= 0 {
+		replaced := bucketInMemory.activeObjects[dstIndex].ObjectAttrs
+		replacedDest = &replaced
+	}
+
+	now := time.Now().Format(timestampFormat)
+	dstObj := srcObj
+	dstObj.Name = destinationObject
+	dstObj.Created = now
+	dstObj.Updated = now
+	dstObj.Deleted = ""
+	dstObj.Generation = nextGeneration(
+		srcObj.Generation,
+		currentDstGeneration,
+		findLastObjectGeneration(wantedDst, bucketInMemory.archivedObjects),
+	)
+	dstObj.Metadata = maps.Clone(srcObj.Metadata)
+	dstObj.ACL = slices.Clone(srcObj.ACL)
+
+	bucketInMemory.deleteObject(sourceObject)
+	newObj := bucketInMemory.addObject(dstObj)
+	s.buckets[bucketName] = bucketInMemory
+
+	return MoveResult{
+		Object:       newObj.StreamingObject(),
+		Source:       srcObj.ObjectAttrs,
+		ReplacedDest: replacedDest,
+	}, nil
 }
 
 func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentEncoding string, contentDisposition string, contentLanguage string, cacheControl string, storageClass string, acl []storage.ACLRule) (StreamingObject, error) {
