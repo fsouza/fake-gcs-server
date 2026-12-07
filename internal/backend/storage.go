@@ -17,6 +17,13 @@ func (NoConditions) ConditionsMet(int64) bool {
 	return true
 }
 
+// MoveResult describes the outcome of an atomic MoveObject operation.
+type MoveResult struct {
+	Object       StreamingObject
+	Source       ObjectAttrs
+	ReplacedDest *ObjectAttrs
+}
+
 // Storage is the generic interface for implementing the backend storage of the
 // server.
 type Storage interface {
@@ -34,6 +41,7 @@ type Storage interface {
 	DeleteObjectWithGeneration(bucketName, objectName string, generation int64) error
 	PatchObject(bucketName, objectName string, attrsToUpdate ObjectAttrs) (StreamingObject, error)
 	UpdateObject(bucketName, objectName string, attrsToUpdate ObjectAttrs) (StreamingObject, error)
+	MoveObject(bucketName, sourceObject, destinationObject string, sourceConditions, destinationConditions Conditions) (MoveResult, error)
 	ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentEncoding string, contentDisposition string, contentLanguage string, cacheControl string, storageClass string, acl []storage.ACLRule) (StreamingObject, error)
 	DeleteAllFiles() error
 }
@@ -45,5 +53,6 @@ func (e Error) Error() string { return string(e) }
 const (
 	BucketNotFound     = Error("bucket not found")
 	BucketNotEmpty     = Error("bucket must be empty prior to deletion")
+	ObjectNotFound     = Error("object not found")
 	PreConditionFailed = Error("Precondition failed")
 )

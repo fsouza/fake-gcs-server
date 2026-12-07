@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -470,6 +472,93 @@ func (s *storageFS) UpdateObject(bucketName, objectName string, attrsToUpdate Ob
 	obj.patch(attrsToUpdate)
 	obj.Generation = 0 // reset generation id
 	return s.CreateObject(obj, NoConditions{})
+}
+
+func (s *storageFS) MoveObject(bucketName, sourceObject, destinationObject string, sourceConditions, destinationConditions Conditions) (MoveResult, error) {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	bucketPath := filepath.Join(s.rootDir, url.PathEscape(bucketName))
+	if _, err := os.Stat(bucketPath); err != nil {
+		if os.IsNotExist(err) {
+			return MoveResult{}, BucketNotFound
+		}
+		return MoveResult{}, err
+	}
+
+	srcPath := filepath.Join(bucketPath, sourceObject)
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return MoveResult{}, ObjectNotFound
+		}
+		return MoveResult{}, err
+	}
+	if info.IsDir() {
+		return MoveResult{}, ObjectNotFound
+	}
+
+	srcAttrs, err := s.getObjectAttrs(bucketName, sourceObject)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return MoveResult{}, ObjectNotFound
+		}
+		return MoveResult{}, err
+	}
+	if !sourceConditions.ConditionsMet(srcAttrs.Generation) {
+		return MoveResult{}, PreConditionFailed
+	}
+
+	var activeDstGen int64
+	var replacedDest *ObjectAttrs
+	if existingDst, err := s.getObjectAttrs(bucketName, destinationObject); err == nil {
+		activeDstGen = existingDst.Generation
+		replacedDest = &existingDst
+	}
+	if !destinationConditions.ConditionsMet(activeDstGen) {
+		return MoveResult{}, PreConditionFailed
+	}
+
+	now := time.Now().Format(timestampFormat)
+	dstAttrs := srcAttrs
+	dstAttrs.Name = destinationObject
+	dstAttrs.Created = now
+	dstAttrs.Updated = now
+	dstAttrs.Deleted = ""
+	dstAttrs.Generation = nextGeneration(srcAttrs.Generation, activeDstGen)
+	dstAttrs.Metadata = maps.Clone(srcAttrs.Metadata)
+	dstAttrs.ACL = slices.Clone(srcAttrs.ACL)
+
+	encoded, err := json.Marshal(dstAttrs)
+	if err != nil {
+		return MoveResult{}, err
+	}
+
+	dstPath := filepath.Join(bucketPath, destinationObject)
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return MoveResult{}, err
+	}
+	if err := os.Rename(srcPath, dstPath); err != nil {
+		return MoveResult{}, err
+	}
+	if err := s.mh.write(dstPath, encoded); err != nil {
+		_ = os.Rename(dstPath, srcPath)
+		return MoveResult{}, err
+	}
+	if err := s.mh.remove(srcPath); err != nil && !os.IsNotExist(err) {
+		return MoveResult{}, err
+	}
+
+	dstObj := StreamingObject{ObjectAttrs: dstAttrs}
+	if err := openObjectAndSetSize(&dstObj, dstPath); err != nil {
+		return MoveResult{}, err
+	}
+
+	return MoveResult{
+		Object:       dstObj,
+		Source:       srcAttrs,
+		ReplacedDest: replacedDest,
+	}, nil
 }
 
 type concatenatedContent struct {
