@@ -528,23 +528,33 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 	}
 	var (
 		metadata *multipartMetadata
+		trailer  *multipartMetadata
 		content  []byte
 	)
 	var contentType string
 	reader := multipart.NewReader(r.Body, params["boundary"])
 
-	var partReaders []io.Reader
-
+	parts := 0
 	part, err := reader.NextPart()
 	for ; err == nil; part, err = reader.NextPart() {
-		if metadata == nil {
+		switch parts {
+		case 0:
 			metadata, err = loadMetadata(part)
 			contentType = metadata.ContentType
-		} else {
+		case 1:
 			contentType = part.Header.Get(contentTypeHeader)
 			content, err = loadContent(part)
-			partReaders = append(partReaders, bytes.NewReader(content))
+		case 2:
+			// A client that computes the checksums while streaming the media
+			// sends them in a JSON part after it.
+			trailer, err = loadMetadata(part)
+		default:
+			return jsonResponse{
+				status:       http.StatusBadRequest,
+				errorMessage: "unexpected part after the trailing checksums",
+			}
 		}
+		parts++
 		if err != nil {
 			break
 		}
@@ -571,9 +581,14 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 		}
 	}
 
-	if err := checkDeclaredChecksums(metadata.Md5Hash, metadata.Crc32c,
-		checksum.EncodedMd5Hash(content), checksum.EncodedCrc32cChecksum(content)); err != nil {
+	actualMd5, actualCrc32c := checksum.EncodedMd5Hash(content), checksum.EncodedCrc32cChecksum(content)
+	if err := checkDeclaredChecksums(metadata.Md5Hash, metadata.Crc32c, actualMd5, actualCrc32c); err != nil {
 		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
+	if trailer != nil {
+		if err := checkDeclaredChecksums(trailer.Md5Hash, trailer.Crc32c, actualMd5, actualCrc32c); err != nil {
+			return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+		}
 	}
 
 	obj := StreamingObject{
@@ -591,7 +606,7 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 			Metadata:           metadata.Metadata,
 			Retention:          convertJsonRetentionToStorage(metadata.Retention),
 		},
-		Content: notImplementedSeeker{io.NopCloser(io.MultiReader(partReaders...))},
+		Content: notImplementedSeeker{io.NopCloser(bytes.NewReader(content))},
 	}
 
 	obj, err = s.createObject(obj, conditions)
