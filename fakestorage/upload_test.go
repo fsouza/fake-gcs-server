@@ -469,21 +469,25 @@ func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
 		client := server.HTTPClient()
 
 		// upload sends the metadata part, the media part, then one JSON part
-		// for each of trailers.
-		upload := func(t *testing.T, name string, trailers ...map[string]any) int {
+		// with each of trailers as its body.
+		upload := func(t *testing.T, name string, trailers ...string) int {
 			t.Helper()
 			var buf bytes.Buffer
 			w := multipart.NewWriter(&buf)
-			jsonPart := func(v any) {
+			jsonPart := func(body []byte) {
 				part, err := w.CreatePart(map[string][]string{contentTypeHeader: {"application/json; charset=UTF-8"}})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := json.NewEncoder(part).Encode(v); err != nil {
+				if _, err := part.Write(body); err != nil {
 					t.Fatal(err)
 				}
 			}
-			jsonPart(map[string]any{"name": name})
+			metadata, err := json.Marshal(map[string]any{"name": name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jsonPart(metadata)
 			dataPart, err := w.CreatePart(map[string][]string{contentTypeHeader: {"text/plain"}})
 			if err != nil {
 				t.Fatal(err)
@@ -492,7 +496,7 @@ func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, trailer := range trailers {
-				jsonPart(trailer)
+				jsonPart([]byte(trailer))
 			}
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
@@ -512,15 +516,20 @@ func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
 			return resp.StatusCode
 		}
 
+		goodTrailer := fmt.Sprintf(`{"crc32c":%q}`, goodCrc32c)
 		cases := []struct {
 			name     string
-			trailers []map[string]any
+			trailers []string
 			want     int
 		}{
-			{"good crc32c", []map[string]any{{"crc32c": goodCrc32c}}, http.StatusOK},
-			{"good md5 and crc32c", []map[string]any{{"md5Hash": goodMd5, "crc32c": goodCrc32c}}, http.StatusOK},
-			{"bad crc32c", []map[string]any{{"crc32c": badCrc32c}}, http.StatusBadRequest},
-			{"part after the trailer", []map[string]any{{"crc32c": goodCrc32c}, {}}, http.StatusBadRequest},
+			{"good crc32c", []string{goodTrailer}, http.StatusOK},
+			{"good md5 and crc32c", []string{fmt.Sprintf(`{"md5Hash":%q,"crc32c":%q}`, goodMd5, goodCrc32c)}, http.StatusOK},
+			{"bad crc32c", []string{fmt.Sprintf(`{"crc32c":%q}`, badCrc32c)}, http.StatusBadRequest},
+			{"part after the trailer", []string{goodTrailer, "{}"}, http.StatusBadRequest},
+			{"empty trailer", []string{""}, http.StatusBadRequest},
+			{"whitespace trailer", []string{" \n"}, http.StatusBadRequest},
+			{"empty trailer before another part", []string{"", "{}"}, http.StatusBadRequest},
+			{"numeric crc32c", []string{`{"crc32c":123}`}, http.StatusBadRequest},
 		}
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -529,6 +538,9 @@ func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
 					t.Fatalf("expected status %d, got %d", tc.want, got)
 				}
 				if tc.want != http.StatusOK {
+					if _, err := server.GetObject(bucketName, name); err == nil {
+						t.Error("expected no object after a rejected upload")
+					}
 					return
 				}
 				obj, err := server.GetObject(bucketName, name)

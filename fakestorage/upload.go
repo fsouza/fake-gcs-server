@@ -548,6 +548,12 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 			// A client that computes the checksums while streaming the media
 			// sends them in a JSON part after it.
 			trailer, err = loadMetadata(part)
+			if err != nil {
+				return jsonResponse{
+					status:       http.StatusBadRequest,
+					errorMessage: fmt.Sprintf("invalid trailing checksums: %v", err),
+				}
+			}
 		default:
 			return jsonResponse{
 				status:       http.StatusBadRequest,
