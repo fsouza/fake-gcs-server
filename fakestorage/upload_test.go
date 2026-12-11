@@ -523,6 +523,9 @@ func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
 			want     int
 		}{
 			{"good crc32c", []string{goodTrailer}, http.StatusOK},
+			{"garbage after trailer", []string{goodTrailer + " garbage"}, http.StatusBadRequest},
+			{"second JSON value in trailer", []string{goodTrailer + "{}"}, http.StatusBadRequest},
+			{"valid trailer with trailing whitespace", []string{goodTrailer + " \r\n\t"}, http.StatusOK},
 			{"good md5 and crc32c", []string{fmt.Sprintf(`{"md5Hash":%q,"crc32c":%q}`, goodMd5, goodCrc32c)}, http.StatusOK},
 			{"bad crc32c", []string{fmt.Sprintf(`{"crc32c":%q}`, badCrc32c)}, http.StatusBadRequest},
 			{"part after the trailer", []string{goodTrailer, "{}"}, http.StatusBadRequest},

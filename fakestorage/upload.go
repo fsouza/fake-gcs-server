@@ -547,7 +547,7 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 		case 2:
 			// A client that computes the checksums while streaming the media
 			// sends them in a JSON part after it.
-			trailer, err = loadMetadata(part)
+			trailer, err = loadTrailingChecksums(part)
 			if err != nil {
 				return jsonResponse{
 					status:       http.StatusBadRequest,
@@ -880,6 +880,23 @@ func loadMetadata(rc io.ReadCloser) (*multipartMetadata, error) {
 	var m multipartMetadata
 	err := json.NewDecoder(rc).Decode(&m)
 	return &m, err
+}
+
+func loadTrailingChecksums(rc io.ReadCloser) (*multipartMetadata, error) {
+	defer rc.Close()
+	var m multipartMetadata
+	dec := json.NewDecoder(rc)
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	switch err := dec.Decode(new(json.RawMessage)); err {
+	case io.EOF:
+		return &m, nil
+	case nil:
+		return nil, errors.New("unexpected additional JSON value")
+	default:
+		return nil, err
+	}
 }
 
 func loadContent(rc io.ReadCloser) ([]byte, error) {
