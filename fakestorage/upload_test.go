@@ -457,6 +457,113 @@ func TestServerUploadChecksumValidation(t *testing.T) {
 	})
 }
 
+func TestServerMultipartUploadTrailingChecksums(t *testing.T) {
+	const bucketName = "trailing-checksum-bucket"
+	const content = "the quick brown fox"
+	goodMd5 := checksum.EncodedMd5Hash([]byte(content))
+	goodCrc32c := checksum.EncodedCrc32cChecksum([]byte(content))
+	const badCrc32c = "AAAAAA==" // 4 zero bytes, wrong for the content
+
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
+		client := server.HTTPClient()
+
+		// upload sends the metadata part, the media part, then one JSON part
+		// with each of trailers as its body.
+		upload := func(t *testing.T, name string, trailers ...string) int {
+			t.Helper()
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			jsonPart := func(body []byte) {
+				part, err := w.CreatePart(map[string][]string{contentTypeHeader: {"application/json; charset=UTF-8"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := part.Write(body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			metadata, err := json.Marshal(map[string]any{"name": name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jsonPart(metadata)
+			dataPart, err := w.CreatePart(map[string][]string{contentTypeHeader: {"text/plain"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dataPart.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+			for _, trailer := range trailers {
+				jsonPart([]byte(trailer))
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			url := fmt.Sprintf("%s/upload/storage/v1/b/%s/o?uploadType=multipart", server.URL(), bucketName)
+			req, err := http.NewRequest(http.MethodPost, url, &buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(contentTypeHeader, "multipart/related; boundary="+w.Boundary())
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode
+		}
+
+		goodTrailer := fmt.Sprintf(`{"crc32c":%q}`, goodCrc32c)
+		cases := []struct {
+			name     string
+			trailers []string
+			want     int
+		}{
+			{"good crc32c", []string{goodTrailer}, http.StatusOK},
+			{"garbage after trailer", []string{goodTrailer + " garbage"}, http.StatusBadRequest},
+			{"second JSON value in trailer", []string{goodTrailer + "{}"}, http.StatusBadRequest},
+			{"valid trailer with trailing whitespace", []string{goodTrailer + " \r\n\t"}, http.StatusOK},
+			{"good md5 and crc32c", []string{fmt.Sprintf(`{"md5Hash":%q,"crc32c":%q}`, goodMd5, goodCrc32c)}, http.StatusOK},
+			{"bad crc32c", []string{fmt.Sprintf(`{"crc32c":%q}`, badCrc32c)}, http.StatusBadRequest},
+			{"part after the trailer", []string{goodTrailer, "{}"}, http.StatusBadRequest},
+			{"empty trailer", []string{""}, http.StatusBadRequest},
+			{"whitespace trailer", []string{" \n"}, http.StatusBadRequest},
+			{"empty trailer before another part", []string{"", "{}"}, http.StatusBadRequest},
+			{"numeric crc32c", []string{`{"crc32c":123}`}, http.StatusBadRequest},
+		}
+		for i, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				name := fmt.Sprintf("object-%d", i)
+				if got := upload(t, name, tc.trailers...); got != tc.want {
+					t.Fatalf("expected status %d, got %d", tc.want, got)
+				}
+				if tc.want != http.StatusOK {
+					if _, err := server.GetObject(bucketName, name); err == nil {
+						t.Error("expected no object after a rejected upload")
+					}
+					return
+				}
+				obj, err := server.GetObject(bucketName, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(obj.Content) != content {
+					t.Errorf("expected content %q, got %q", content, obj.Content)
+				}
+				if obj.ContentType != "text/plain" {
+					t.Errorf("expected content type %q, got %q", "text/plain", obj.ContentType)
+				}
+				if obj.Crc32c != goodCrc32c {
+					t.Errorf("expected CRC32C %q, got %q", goodCrc32c, obj.Crc32c)
+				}
+			})
+		}
+	})
+}
+
 func TestServerClientObjectOperationsWithIfGenerationMatchPrecondition(t *testing.T) {
 	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
 		const (
