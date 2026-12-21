@@ -1206,16 +1206,15 @@ func (s *Server) downloadObject(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("X-Goog-Stored-Content-Encoding", storedContentEncoding)
 
-		// response-* query parameters override the stored metadata in the
-		// response headers, see
+		// response-* query parameters override the response headers, see
 		// https://cloud.google.com/storage/docs/xml-api/reference-headers#query
-		for param, header := range map[string]string{
-			"response-content-disposition": contentDispositionHeader,
-			"response-content-type":        contentTypeHeader,
-		} {
-			if value := r.URL.Query().Get(param); value != "" {
-				w.Header().Set(header, value)
-			}
+		if value := r.URL.Query().Get("response-content-disposition"); value != "" {
+			w.Header().Set(contentDispositionHeader, value)
+		}
+		// GCS ignores response-content-type when the object has a stored
+		// content type.
+		if value := r.URL.Query().Get("response-content-type"); value != "" && obj.ContentType == "" {
+			w.Header().Set(contentTypeHeader, value)
 		}
 	}
 
