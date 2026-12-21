@@ -856,15 +856,24 @@ func TestServerClientObjectReadResponseHeaderOverrides(t *testing.T) {
 				},
 				Content: []byte("something"),
 			},
+			{
+				ObjectAttrs: ObjectAttrs{
+					BucketName: "mybucket.mydomain.com",
+					Name:       "files/txt/no-content-type",
+				},
+				Content: []byte("something"),
+			},
 		},
 	}
 	tests := []struct {
 		testCase        string
+		objectName      string
 		query           string
 		expectedHeaders map[string]string
 	}{
 		{
 			"no overrides",
+			"files/txt/text-01.txt",
 			"",
 			map[string]string{
 				"content-type":        "text/plain",
@@ -872,11 +881,21 @@ func TestServerClientObjectReadResponseHeaderOverrides(t *testing.T) {
 			},
 		},
 		{
-			"override content-disposition and content-type",
+			"override content-disposition, keep stored content-type",
+			"files/txt/text-01.txt",
 			"?response-content-disposition=attachment%3B%20filename%3Dtext-01.txt%3B&response-content-type=application%2Foctet-stream",
 			map[string]string{
-				"content-type":        "application/octet-stream",
+				"content-type":        "text/plain",
 				"content-disposition": "attachment; filename=text-01.txt;",
+			},
+		},
+		{
+			"override content-type when the object has none",
+			"files/txt/no-content-type",
+			"?response-content-type=application%2Foctet-stream",
+			map[string]string{
+				"content-type":        "application/octet-stream",
+				"content-disposition": "",
 			},
 		},
 	}
@@ -887,7 +906,7 @@ func TestServerClientObjectReadResponseHeaderOverrides(t *testing.T) {
 	client := server.HTTPClient()
 	for _, test := range tests {
 		t.Run(test.testCase, func(t *testing.T) {
-			url := "https://mybucket.mydomain.com:4443/files/txt/text-01.txt" + test.query
+			url := "https://mybucket.mydomain.com:4443/" + test.objectName + test.query
 			req, err := http.NewRequest(http.MethodGet, url, nil)
 			if err != nil {
 				t.Fatal(err)
