@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1500,6 +1501,66 @@ func unique(in []string) []string {
 		}
 	}
 	return out
+}
+
+func TestListObjectsPagesCountPrefixes(t *testing.T) {
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: "some-bucket", VersioningEnabled: true})
+		for i, name := range []string{"a/b", "a/c", "a-d", "dir/", "dir/x", "e", "f/g", "e", "e"} {
+			// Named, as a coarse clock gives successive objects the same generation
+			server.CreateObject(Object{ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: name, Generation: int64(i + 1)}})
+		}
+		for _, test := range []struct {
+			options  ListOptions
+			expected []string
+		}{
+			{ListOptions{Delimiter: "/"}, []string{"a-d", "prefix a/", "prefix dir/", "e", "prefix f/"}},
+			{ListOptions{Delimiter: "/", IncludeTrailingDelimiter: true}, []string{"a-d", "prefix a/", "prefix dir/", "dir/", "e", "prefix f/"}},
+			{ListOptions{Delimiter: "/", Versions: true}, []string{"a-d", "prefix a/", "prefix dir/", "e", "e", "e", "prefix f/"}},
+			{ListOptions{Versions: true}, []string{"a-d", "a/b", "a/c", "dir/", "dir/x", "e", "e", "e", "f/g"}},
+		} {
+			for maxResults := 1; maxResults <= len(test.expected)+1; maxResults++ {
+				t.Run(fmt.Sprintf("%+v by %d", test.options, maxResults), func(t *testing.T) {
+					options := test.options
+					options.MaxResults = maxResults
+					var listed []string
+					generations := make(map[int64]bool)
+					remaining := len(test.expected)
+					for {
+						page, err := server.ListObjectsWithOptionsPaginated("some-bucket", options)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if size := len(page.Objects) + len(page.Prefixes); size != min(maxResults, remaining) {
+							t.Fatalf("wrong page size after %q\nwant %d\ngot  %d", listed, min(maxResults, remaining), size)
+						} else {
+							remaining -= size
+						}
+						for _, prefix := range page.Prefixes {
+							listed = append(listed, "prefix "+prefix)
+						}
+						for _, obj := range page.Objects {
+							listed = append(listed, obj.Name)
+							if generations[obj.Generation] {
+								t.Errorf("generation %d of %q listed twice", obj.Generation, obj.Name)
+							}
+							generations[obj.Generation] = true
+						}
+						if page.NextPageToken == "" {
+							break
+						}
+						options.PageToken = page.NextPageToken
+					}
+					expected := slices.Clone(test.expected)
+					slices.Sort(expected)
+					slices.Sort(listed)
+					if !slices.Equal(listed, expected) {
+						t.Errorf("wrong entries listed\nwant %q\ngot  %q", expected, listed)
+					}
+				})
+			}
+		}
+	})
 }
 
 func TestServerClientListAfterCreateQueryingAllVersions(t *testing.T) {
