@@ -989,6 +989,36 @@ func (s *Server) setObjectACL(r *http.Request) jsonResponse {
 	}}
 }
 
+// parseCopyMetadata reads the optional body of a copy or rewrite, and whether
+// it replaces the source's metadata. GCS never merges the two: a body that
+// sets any property, even to the empty string, describes the whole of the new
+// object, and one that sets none leaves it described as the source is.
+func parseCopyMetadata(body io.Reader) (multipartMetadata, bool, error) {
+	var metadata multipartMetadata
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return metadata, false, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return metadata, false, nil
+	}
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		return metadata, false, err
+	}
+	var properties map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &properties); err != nil {
+		return metadata, false, err
+	}
+	for name, value := range properties {
+		if name == "kind" || string(value) == "null" ||
+			(name == "metadata" && len(metadata.Metadata) == 0) {
+			continue
+		}
+		return metadata, true, nil
+	}
+	return metadata, false, nil
+}
+
 func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 	vars := unescapeMuxVars(mux.Vars(r))
 	obj, err := s.objectWithGenerationOnValidGeneration(vars["sourceBucket"], vars["sourceObject"], r.FormValue("sourceGeneration"))
@@ -1020,29 +1050,16 @@ func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
 	}
 
-	var metadata multipartMetadata
-	err = json.NewDecoder(r.Body).Decode(&metadata)
-	if err != nil && err != io.EOF { // The body is optional
+	metadata, replaces, err := parseCopyMetadata(r.Body)
+	if err != nil {
 		return jsonResponse{errorMessage: "Invalid metadata", status: http.StatusBadRequest}
 	}
-
-	// Only supplied metadata overwrites the new object's metadata
-	if len(metadata.Metadata) == 0 {
+	if !replaces {
 		metadata.Metadata = obj.Metadata
-	}
-	if metadata.ContentType == "" {
 		metadata.ContentType = obj.ContentType
-	}
-	if metadata.ContentEncoding == "" {
 		metadata.ContentEncoding = obj.ContentEncoding
-	}
-	if metadata.ContentDisposition == "" {
 		metadata.ContentDisposition = obj.ContentDisposition
-	}
-	if metadata.ContentLanguage == "" {
 		metadata.ContentLanguage = obj.ContentLanguage
-	}
-	if metadata.CacheControl == "" {
 		metadata.CacheControl = obj.CacheControl
 	}
 
