@@ -1069,6 +1069,9 @@ func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 			ContentLanguage:    metadata.ContentLanguage,
 			CacheControl:       metadata.CacheControl,
 			Metadata:           metadata.Metadata,
+			// Not inherited from the source: a copy that names no class
+			// gets the default, whatever the class of the object copied.
+			StorageClass: metadata.StorageClass,
 		},
 		Content: obj.Content,
 	}
