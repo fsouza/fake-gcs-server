@@ -1769,13 +1769,73 @@ func TestServiceClientRewriteObject(t *testing.T) {
 				if obj.ContentType != contentType {
 					t.Errorf("wrong content type\nwant %q\ngot  %q", contentType, obj.ContentType)
 				}
-				if obj.CacheControl != cacheControl {
-					t.Errorf("wrong cache control\nwant %q\ngot  %q", cacheControl, obj.CacheControl)
+				// not named by the copy, which describes the whole object
+				if obj.CacheControl != "" {
+					t.Errorf("wrong cache control\nwant none\ngot  %q", obj.CacheControl)
 				}
 				if !reflect.DeepEqual(obj.Metadata, copier.Metadata) {
 					t.Errorf("wrong meta data\nwant %+v\ngot  %+v", copier.Metadata, obj.Metadata)
 				}
 			})
+		}
+	})
+}
+
+// What each body was measured to do on GCS.
+func TestCopyObjectMetadataIsNotMerged(t *testing.T) {
+	const bucketName = "copy-metadata-bucket"
+	source := ObjectAttrs{
+		BucketName:         bucketName,
+		Name:               "source.txt",
+		ContentType:        "text/x",
+		ContentEncoding:    "identity",
+		ContentDisposition: "inline",
+		ContentLanguage:    "fr",
+		CacheControl:       "no-cache",
+		Metadata:           map[string]string{"k": "v"},
+	}
+	tests := []struct {
+		body     string
+		expected ObjectAttrs
+	}{
+		{"", source},
+		{"{}", source},
+		{`{"kind":"storage#object"}`, source},
+		{`{"metadata":{}}`, source},
+		{`{"metadata":{"n":"w"}}`, ObjectAttrs{Metadata: map[string]string{"n": "w"}}},
+		{`{"contentType":"text/y"}`, ObjectAttrs{ContentType: "text/y"}},
+		{`{"contentType":""}`, ObjectAttrs{}},
+		{`{"storageClass":"COLDLINE"}`, ObjectAttrs{}},
+	}
+	objs := []Object{{ObjectAttrs: source, Content: []byte("some content")}}
+	runServersTest(t, runServersOptions{objs: objs}, func(t *testing.T, server *Server) {
+		for _, operation := range []string{"rewriteTo", "copyTo"} {
+			for _, test := range tests {
+				t.Run(operation+" "+test.body, func(t *testing.T) {
+					url := fmt.Sprintf("%s/storage/v1/b/%s/o/source.txt/%s/b/%s/o/copy.txt", server.URL(), bucketName, operation, bucketName)
+					resp, err := server.HTTPClient().Post(url, "application/json", strings.NewReader(test.body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("wrong status\nwant %d\ngot  %d", http.StatusOK, resp.StatusCode)
+					}
+					obj, err := server.GetObject(bucketName, "copy.txt")
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := []string{obj.ContentType, obj.ContentEncoding, obj.ContentDisposition, obj.ContentLanguage, obj.CacheControl}
+					want := []string{test.expected.ContentType, test.expected.ContentEncoding, test.expected.ContentDisposition, test.expected.ContentLanguage, test.expected.CacheControl}
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("wrong headers on object\nwant %q\ngot  %q", want, got)
+					}
+					if len(obj.Metadata) != len(test.expected.Metadata) ||
+						(len(obj.Metadata) > 0 && !reflect.DeepEqual(obj.Metadata, test.expected.Metadata)) {
+						t.Errorf("wrong metadata on object\nwant %v\ngot  %v", test.expected.Metadata, obj.Metadata)
+					}
+				})
+			}
 		}
 	})
 }
