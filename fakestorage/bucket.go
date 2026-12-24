@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -38,7 +39,11 @@ func (s *Server) CreateBucket(name string) {
 
 func (s *Server) updateBucket(r *http.Request) jsonResponse {
 	bucketName := unescapeMuxVars(mux.Vars(r))["bucketName"]
-	attrsToUpdate, err := getBucketAttrsToUpdate(r.Body)
+	current, err := s.backend.GetBucket(bucketName)
+	if err != nil {
+		return jsonResponse{status: http.StatusNotFound}
+	}
+	attrsToUpdate, err := getBucketAttrsToUpdate(r.Body, current)
 	if err != nil {
 		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
 	}
@@ -56,18 +61,39 @@ func (s *Server) updateBucket(r *http.Request) jsonResponse {
 	return jsonResponse{data: newBucketResponse(bucket, s.options.BucketsLocation, s.externalURL)}
 }
 
-func getBucketAttrsToUpdate(body io.ReadCloser) (backend.BucketAttrs, error) {
+// getBucketAttrsToUpdate applies a PATCH body to the bucket's current
+// attributes: fields the body leaves out keep their value, and a label set to
+// null is removed.
+func getBucketAttrsToUpdate(body io.ReadCloser, current backend.Bucket) (backend.BucketAttrs, error) {
 	var data struct {
-		DefaultEventBasedHold bool             `json:"defaultEventBasedHold,omitempty"`
-		Versioning            bucketVersioning `json:"versioning,omitempty"`
+		DefaultEventBasedHold *bool              `json:"defaultEventBasedHold"`
+		Versioning            *bucketVersioning  `json:"versioning"`
+		Labels                map[string]*string `json:"labels"`
 	}
 	err := json.NewDecoder(body).Decode(&data)
 	if err != nil {
 		return backend.BucketAttrs{}, err
 	}
 	attrsToUpdate := backend.BucketAttrs{
-		DefaultEventBasedHold: data.DefaultEventBasedHold,
-		VersioningEnabled:     data.Versioning.Enabled,
+		DefaultEventBasedHold: current.DefaultEventBasedHold,
+		VersioningEnabled:     current.VersioningEnabled,
+		Labels:                maps.Clone(current.Labels),
+	}
+	if data.DefaultEventBasedHold != nil {
+		attrsToUpdate.DefaultEventBasedHold = *data.DefaultEventBasedHold
+	}
+	if data.Versioning != nil {
+		attrsToUpdate.VersioningEnabled = data.Versioning.Enabled
+	}
+	for key, value := range data.Labels {
+		if value == nil {
+			delete(attrsToUpdate.Labels, key)
+			continue
+		}
+		if attrsToUpdate.Labels == nil {
+			attrsToUpdate.Labels = map[string]string{}
+		}
+		attrsToUpdate.Labels[key] = *value
 	}
 	return attrsToUpdate, nil
 }
@@ -136,6 +162,7 @@ func (s *Server) createBucketByPost(r *http.Request) jsonResponse {
 		Versioning            *bucketVersioning `json:"versioning,omitempty"`
 		DefaultEventBasedHold bool              `json:"defaultEventBasedHold,omitempty"`
 		ACL                   []aclRule         `json:"acl,omitempty"`
+		Labels                map[string]string `json:"labels,omitempty"`
 	}
 
 	// Read the bucket props from the request body JSON
@@ -171,7 +198,7 @@ func (s *Server) createBucketByPost(r *http.Request) jsonResponse {
 	}
 
 	// Create the named bucket
-	if err := s.backend.CreateBucket(name, backend.BucketAttrs{VersioningEnabled: versioning, DefaultEventBasedHold: defaultEventBasedHold, ACL: acl}); err != nil {
+	if err := s.backend.CreateBucket(name, backend.BucketAttrs{VersioningEnabled: versioning, DefaultEventBasedHold: defaultEventBasedHold, ACL: acl, Labels: data.Labels}); err != nil {
 		return jsonResponse{errorMessage: err.Error()}
 	}
 

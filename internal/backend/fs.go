@@ -128,6 +128,7 @@ func (s *storageFS) ListBuckets() ([]Bucket, error) {
 				TimeCreated:           timespecToTime(createTimeFromFileInfo(fileInfo)),
 				DefaultEventBasedHold: attrs.DefaultEventBasedHold,
 				ACL:                   attrs.ACL,
+				Labels:                attrs.Labels,
 			})
 		}
 	}
@@ -154,6 +155,7 @@ func (s *storageFS) UpdateBucket(bucketName string, attrsToUpdate BucketAttrs) e
 	// by UpdateBucketACL.
 	attrs.DefaultEventBasedHold = attrsToUpdate.DefaultEventBasedHold
 	attrs.VersioningEnabled = attrsToUpdate.VersioningEnabled
+	attrs.Labels = attrsToUpdate.Labels
 	encoded, err := json.Marshal(attrs)
 	if err != nil {
 		return err
@@ -191,7 +193,7 @@ func (s *storageFS) GetBucket(name string) (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
-	return Bucket{Name: name, VersioningEnabled: false, TimeCreated: timespecToTime(createTimeFromFileInfo(dirInfo)), DefaultEventBasedHold: attrs.DefaultEventBasedHold, ACL: attrs.ACL}, err
+	return Bucket{Name: name, VersioningEnabled: false, TimeCreated: timespecToTime(createTimeFromFileInfo(dirInfo)), DefaultEventBasedHold: attrs.DefaultEventBasedHold, ACL: attrs.ACL, Labels: attrs.Labels}, err
 }
 
 func getBucketAttributes(path string) (BucketAttrs, error) {

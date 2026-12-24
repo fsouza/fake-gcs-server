@@ -17,6 +17,7 @@ type Bucket struct {
 	TimeCreated           time.Time
 	DefaultEventBasedHold bool
 	ACL                   []storage.ACLRule
+	Labels                map[string]string
 }
 
 const bucketMetadataSuffix = ".bucketMetadata"
@@ -25,4 +26,5 @@ type BucketAttrs struct {
 	DefaultEventBasedHold bool
 	VersioningEnabled     bool
 	ACL                   []storage.ACLRule
+	Labels                map[string]string
 }

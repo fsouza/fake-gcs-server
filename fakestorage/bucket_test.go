@@ -52,6 +52,77 @@ func TestServerClientUpdateBucketAttrs(t *testing.T) {
 	})
 }
 
+// A bucket update only carries the fields being changed, so the fields it
+// leaves out must keep their stored value.
+func TestServerClientUpdateBucketAttrsKeepsOtherFields(t *testing.T) {
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		const bucketName = "versioned-bucket"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName, VersioningEnabled: true})
+		attrs, err := server.Client().Bucket(bucketName).Update(context.Background(), storage.BucketAttrsToUpdate{DefaultEventBasedHold: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !attrs.VersioningEnabled {
+			t.Error("versioning was turned off by an update that did not set it")
+		}
+		if !attrs.DefaultEventBasedHold {
+			t.Error("expected default event based hold to be true")
+		}
+	})
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "hold-bucket"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName, DefaultEventBasedHold: true})
+		var update storage.BucketAttrsToUpdate
+		update.SetLabel("env", "test")
+		attrs, err := server.Client().Bucket(bucketName).Update(context.Background(), update)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !attrs.DefaultEventBasedHold {
+			t.Error("default event based hold was cleared by an update that did not set it")
+		}
+	})
+}
+
+func TestServerClientBucketLabels(t *testing.T) {
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "labeled-bucket"
+		ctx := context.Background()
+		bucket := server.Client().Bucket(bucketName)
+		err := bucket.Create(ctx, "project", &storage.BucketAttrs{Labels: map[string]string{"env": "dev", "team": "storage"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attrs, err := bucket.Attrs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]string{"env": "dev", "team": "storage"}; !reflect.DeepEqual(attrs.Labels, want) {
+			t.Errorf("labels after create: got %v, want %v", attrs.Labels, want)
+		}
+
+		var update storage.BucketAttrsToUpdate
+		update.SetLabel("env", "prod")
+		update.SetLabel("owner", "me")
+		update.DeleteLabel("team")
+		attrs, err = bucket.Update(ctx, update)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"env": "prod", "owner": "me"}
+		if !reflect.DeepEqual(attrs.Labels, want) {
+			t.Errorf("labels in update response: got %v, want %v", attrs.Labels, want)
+		}
+		attrs, err = bucket.Attrs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(attrs.Labels, want) {
+			t.Errorf("labels after update: got %v, want %v", attrs.Labels, want)
+		}
+	})
+}
+
 func TestServerClientBucketACL(t *testing.T) {
 	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
 		const bucketName = "acl-bucket"

@@ -34,7 +34,15 @@ type bucketInMemory struct {
 }
 
 func newBucketInMemory(name string, versioningEnabled bool, bucketAttrs BucketAttrs) bucketInMemory {
-	return bucketInMemory{Bucket{name, versioningEnabled, time.Now(), bucketAttrs.DefaultEventBasedHold, bucketAttrs.ACL}, []Object{}, []Object{}}
+	bucket := Bucket{
+		Name:                  name,
+		VersioningEnabled:     versioningEnabled,
+		TimeCreated:           time.Now(),
+		DefaultEventBasedHold: bucketAttrs.DefaultEventBasedHold,
+		ACL:                   bucketAttrs.ACL,
+		Labels:                bucketAttrs.Labels,
+	}
+	return bucketInMemory{bucket, []Object{}, []Object{}}
 }
 
 func (bm *bucketInMemory) addObject(obj Object) Object {
@@ -182,6 +190,7 @@ func (s *storageMemory) UpdateBucket(bucketName string, attrsToUpdate BucketAttr
 	}
 	bucketInMemory.DefaultEventBasedHold = attrsToUpdate.DefaultEventBasedHold
 	bucketInMemory.VersioningEnabled = attrsToUpdate.VersioningEnabled
+	bucketInMemory.Labels = attrsToUpdate.Labels
 	s.buckets[bucketName] = bucketInMemory
 	return nil
 }
