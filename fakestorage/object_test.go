@@ -2830,6 +2830,47 @@ func TestServiceClientComposeObject(t *testing.T) {
 	})
 }
 
+func TestServiceClientCopyObjectStorageClass(t *testing.T) {
+	const bucketName = "copy-class-bucket"
+	objs := []Object{
+		{
+			ObjectAttrs: ObjectAttrs{
+				BucketName:   bucketName,
+				Name:         "source.txt",
+				StorageClass: "NEARLINE",
+			},
+			Content: []byte("some content"),
+		},
+	}
+	runServersTest(t, runServersOptions{objs: objs}, func(t *testing.T, server *Server) {
+		client := server.Client()
+		src := client.Bucket(bucketName).Object("source.txt")
+		for _, test := range []struct{ named, expected string }{
+			{"COLDLINE", "COLDLINE"},
+			// the default, not the source's
+			{"", "STANDARD"},
+		} {
+			dst := client.Bucket(bucketName).Object("copy-" + test.expected)
+			copier := dst.CopierFrom(src)
+			copier.StorageClass = test.named
+			copied, err := copier.Run(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if copied.StorageClass != test.expected {
+				t.Errorf("wrong storage class returned\nwant %q\ngot  %q", test.expected, copied.StorageClass)
+			}
+			attrs, err := dst.Attrs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attrs.StorageClass != test.expected {
+				t.Errorf("wrong storage class on object\nwant %q\ngot  %q", test.expected, attrs.StorageClass)
+			}
+		}
+	})
+}
+
 func TestServiceClientCopyObjectPredefinedACL(t *testing.T) {
 	const bucketName = "copy-acl-bucket"
 	objs := []Object{
