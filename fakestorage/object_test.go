@@ -1456,6 +1456,38 @@ func TestServerClientListAfterCreate(t *testing.T) {
 	}
 }
 
+func TestListObjectsMultiCharacterDelimiter(t *testing.T) {
+	var objs []Object
+	for _, name := range []string{"a--b", "a--c", "a-d", "e", "f--g", "p--q--r", "p--s"} {
+		objs = append(objs, Object{ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: name}})
+	}
+	runServersTest(t, runServersOptions{objs: objs}, func(t *testing.T, server *Server) {
+		for _, test := range []struct {
+			prefix           string
+			expectedNames    []string
+			expectedPrefixes []string
+		}{
+			{"", []string{"a-d", "e"}, []string{"a--", "f--", "p--"}},
+			{"p--", []string{"p--s"}, []string{"p--q--"}},
+		} {
+			objects, prefixes, err := server.ListObjectsWithOptions("some-bucket", ListOptions{Prefix: test.prefix, Delimiter: "--"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			names := []string{}
+			for _, obj := range objects {
+				names = append(names, obj.Name)
+			}
+			if !reflect.DeepEqual(names, test.expectedNames) {
+				t.Errorf("wrong names returned\nwant %#v\ngot  %#v", test.expectedNames, names)
+			}
+			if !reflect.DeepEqual(prefixes, test.expectedPrefixes) {
+				t.Errorf("wrong prefixes returned\nwant %#v\ngot  %#v", test.expectedPrefixes, prefixes)
+			}
+		}
+	})
+}
+
 func TestObjectStoragePagination(t *testing.T) {
 	runServersTest(t, runServersOptions{objs: getObjectsForListTests()}, func(t *testing.T, server *Server) {
 		server.CreateBucketWithOpts(CreateBucketOpts{Name: "empty-bucket"})

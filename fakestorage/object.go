@@ -408,7 +408,7 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 		objName := strings.Replace(obj.Name, options.Prefix, "", 1)
 		delimPos := strings.Index(objName, options.Delimiter)
 		if options.Delimiter != "" && delimPos > -1 {
-			prefix := obj.Name[:len(options.Prefix)+delimPos+1]
+			prefix := obj.Name[:len(options.Prefix)+delimPos+len(options.Delimiter)]
 			// GCS matches the glob against the collapsed prefix itself
 			// (including its trailing delimiter), not against the object
 			// names beneath it.
