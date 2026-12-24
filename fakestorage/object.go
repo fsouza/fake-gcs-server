@@ -388,16 +388,18 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 		return ListResponse{}, err
 	}
 	objects := fromBackendObjectsAttrs(backendObjects)
-	slices.SortFunc(objects, func(left, right ObjectAttrs) int {
+	// Stable, so that generations of one name keep their order from page to page
+	slices.SortStableFunc(objects, func(left, right ObjectAttrs) int {
 		return strings.Compare(left.Name, right.Name)
 	})
 	var respObjects []ObjectAttrs
 	prefixes := make(map[string]bool)
 
 	startOffset := options.StartOffset
+	skip := 0
 	if options.PageToken != "" {
 		// pageToken supersedes startOffset if provided
-		startOffset = options.PageToken
+		startOffset, skip = parsePageToken(options.PageToken)
 	}
 
 	for _, obj := range objects {
@@ -417,9 +419,9 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 			}
 			if isInOffset(prefix, startOffset, options.EndOffset) {
 				prefixes[prefix] = true
-			}
-			if options.IncludeTrailingDelimiter && obj.Name == prefix {
-				respObjects = append(respObjects, obj)
+				if options.IncludeTrailingDelimiter && obj.Name == prefix {
+					respObjects = append(respObjects, obj)
+				}
 			}
 		} else {
 			if options.MatchGlob != "" && !doublestar.MatchUnvalidated(options.MatchGlob, obj.Name) {
@@ -435,12 +437,71 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 		respPrefixes = append(respPrefixes, p)
 	}
 	sort.Strings(respPrefixes)
-	nextPageToken := ""
-	if options.MaxResults > 0 && len(respObjects) > options.MaxResults {
-		nextPageToken = respObjects[options.MaxResults].Name
-		respObjects = respObjects[:options.MaxResults]
-	}
+	respObjects, respPrefixes, nextPageToken := pageOf(respObjects, respPrefixes, startOffset, skip, options.MaxResults)
 	return ListResponse{respObjects, respPrefixes, nextPageToken}, nil
+}
+
+// pageOf cuts one page from the sorted objects and prefixes of a listing.
+// maxResults counts the two together, in the order of their names, a prefix
+// ahead of an object of the same name. The first skip entries named
+// startOffset were on the page before.
+func pageOf(objects []ObjectAttrs, prefixes []string, startOffset string, skip int, maxResults int) ([]ObjectAttrs, []string, string) {
+	var pageObjects []ObjectAttrs
+	pagePrefixes := make([]string, 0, len(prefixes))
+	// how many entries in a row had the name of the last
+	previous, run := "", 0
+	for len(objects) > 0 || len(prefixes) > 0 {
+		isPrefix := len(objects) == 0 || (len(prefixes) > 0 && prefixes[0] <= objects[0].Name)
+		var name string
+		if isPrefix {
+			name = prefixes[0]
+		} else {
+			name = objects[0].Name
+		}
+		if name != previous {
+			previous, run = name, 0
+		}
+		if name != startOffset || run >= skip {
+			if maxResults > 0 && len(pageObjects)+len(pagePrefixes) == maxResults {
+				return pageObjects, pagePrefixes, formatPageToken(name, run)
+			}
+			if isPrefix {
+				pagePrefixes = append(pagePrefixes, name)
+			} else {
+				pageObjects = append(pageObjects, objects[0])
+			}
+		}
+		run++
+		if isPrefix {
+			prefixes = prefixes[1:]
+		} else {
+			objects = objects[1:]
+		}
+	}
+	return pageObjects, pagePrefixes, ""
+}
+
+// formatPageToken names the entry a page starts from. Several entries share a
+// name where a listing includes every generation, or an object as well as the
+// prefix it is named for, and a page that starts among them says how many of
+// them came before. No object name holds a line feed.
+func formatPageToken(name string, skip int) string {
+	if skip == 0 {
+		return name
+	}
+	return name + "\n" + strconv.Itoa(skip)
+}
+
+func parsePageToken(token string) (string, int) {
+	name, count, found := strings.Cut(token, "\n")
+	if !found {
+		return token, 0
+	}
+	skip, err := strconv.Atoi(count)
+	if err != nil {
+		return token, 0
+	}
+	return name, skip
 }
 
 func isInOffset(name, startOffset, endOffset string) bool {
