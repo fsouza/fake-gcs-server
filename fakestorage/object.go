@@ -6,6 +6,7 @@ package fakestorage
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -389,15 +390,20 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 	}
 	objects := fromBackendObjectsAttrs(backendObjects)
 	slices.SortFunc(objects, func(left, right ObjectAttrs) int {
-		return strings.Compare(left.Name, right.Name)
+		// GCS lists the versions of an object in order of increasing generation.
+		return cmp.Or(strings.Compare(left.Name, right.Name), cmp.Compare(left.Generation, right.Generation))
 	})
 	var respObjects []ObjectAttrs
 	prefixes := make(map[string]bool)
 
 	startOffset := options.StartOffset
+	var startGeneration int64
 	if options.PageToken != "" {
 		// pageToken supersedes startOffset if provided
 		startOffset = options.PageToken
+		if options.Versions {
+			startOffset, startGeneration = parseVersionsPageToken(options.PageToken)
+		}
 	}
 
 	for _, obj := range objects {
@@ -425,7 +431,8 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 			if options.MatchGlob != "" && !doublestar.MatchUnvalidated(options.MatchGlob, obj.Name) {
 				continue
 			}
-			if isInOffset(obj.Name, startOffset, options.EndOffset) {
+			if isInOffset(obj.Name, startOffset, options.EndOffset) &&
+				(obj.Name != startOffset || obj.Generation >= startGeneration) {
 				respObjects = append(respObjects, obj)
 			}
 		}
@@ -437,10 +444,35 @@ func (s *Server) ListObjectsWithOptionsPaginated(bucketName string, options List
 	sort.Strings(respPrefixes)
 	nextPageToken := ""
 	if options.MaxResults > 0 && len(respObjects) > options.MaxResults {
-		nextPageToken = respObjects[options.MaxResults].Name
+		next := respObjects[options.MaxResults]
+		nextPageToken = next.Name
+		if options.Versions {
+			// The next page may start in the middle of an object's versions.
+			nextPageToken += versionsPageTokenSeparator + strconv.FormatInt(next.Generation, 10)
+		}
 		respObjects = respObjects[:options.MaxResults]
 	}
 	return ListResponse{respObjects, respPrefixes, nextPageToken}, nil
+}
+
+// versionsPageTokenSeparator joins the object name and the generation in the
+// page token of a listing with versions. GCS object names can't contain a line
+// feed, so such a token can't be mistaken for a token that holds only a name.
+const versionsPageTokenSeparator = "\n"
+
+// parseVersionsPageToken returns the object name and generation the next page
+// starts at. A token without a generation, as older releases returned, starts
+// at the first version of the object.
+func parseVersionsPageToken(token string) (string, int64) {
+	name, generationStr, found := strings.Cut(token, versionsPageTokenSeparator)
+	if !found {
+		return token, 0
+	}
+	generation, err := strconv.ParseInt(generationStr, 10, 64)
+	if err != nil {
+		return token, 0
+	}
+	return name, generation
 }
 
 func isInOffset(name, startOffset, endOffset string) bool {

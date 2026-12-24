@@ -1481,6 +1481,85 @@ func TestObjectStoragePagination(t *testing.T) {
 	})
 }
 
+type objectVersion struct {
+	name       string
+	generation int64
+}
+
+// Every version in the bucket, in the order GCS lists them: by name, then by
+// increasing generation.
+var versionsForPaginationTests = []objectVersion{
+	{"a", 1001}, {"a", 1002}, {"a", 1003},
+	{"b", 1001}, {"b", 1002},
+	{"c", 1001},
+}
+
+func createVersionsForPaginationTests(server *Server) {
+	server.CreateBucketWithOpts(CreateBucketOpts{Name: "versioned-bucket", VersioningEnabled: true})
+	for _, v := range versionsForPaginationTests {
+		server.CreateObject(Object{
+			ObjectAttrs: ObjectAttrs{BucketName: "versioned-bucket", Name: v.name, Generation: v.generation},
+			Content:     []byte(fmt.Sprintf("%s#%d", v.name, v.generation)),
+		})
+	}
+}
+
+func TestServerClientListVersionsPagination(t *testing.T) {
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		createVersionsForPaginationTests(server)
+		client := server.Client()
+		for pageSize := 1; pageSize <= len(versionsForPaginationTests); pageSize++ {
+			t.Run(fmt.Sprintf("page size %d", pageSize), func(t *testing.T) {
+				var got []objectVersion
+				token := ""
+				// One more page than needed, so a token that never advances
+				// can't loop forever.
+				for range len(versionsForPaginationTests) + 1 {
+					it := client.Bucket("versioned-bucket").Objects(context.TODO(), &storage.Query{Versions: true})
+					var page []*storage.ObjectAttrs
+					next, err := iterator.NewPager(it, pageSize, token).NextPage(&page)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, obj := range page {
+						got = append(got, objectVersion{obj.Name, obj.Generation})
+					}
+					if next == "" {
+						break
+					}
+					token = next
+				}
+				if !reflect.DeepEqual(got, versionsForPaginationTests) {
+					t.Errorf("wrong versions returned\nwant %v\ngot  %v", versionsForPaginationTests, got)
+				}
+			})
+		}
+	})
+}
+
+func TestListVersionsWithNamePageToken(t *testing.T) {
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		createVersionsForPaginationTests(server)
+		// A token that holds only an object name, as older releases returned,
+		// starts at the first version of that object.
+		response, err := server.ListObjectsWithOptionsPaginated("versioned-bucket", ListOptions{
+			Versions:  true,
+			PageToken: "b",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []objectVersion
+		for _, obj := range response.Objects {
+			got = append(got, objectVersion{obj.Name, obj.Generation})
+		}
+		want := versionsForPaginationTests[3:]
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("wrong versions returned\nwant %v\ngot  %v", want, got)
+		}
+	})
+}
+
 func contains(s []int64, e int64) bool {
 	for _, a := range s {
 		if a == e {
