@@ -1494,16 +1494,53 @@ func (s *Server) updateObject(r *http.Request) jsonResponse {
 	return jsonResponse{data: fromBackendObjects([]backend.StreamingObject{backendObj})[0]}
 }
 
+// composeSource is one entry of a compose request's sourceObjects. A source
+// may name the generation it means and an ifGenerationMatch it must satisfy.
+type composeSource struct {
+	Name                string
+	Generation          int64 `json:"generation,omitempty,string"`
+	ObjectPreconditions struct {
+		IfGenerationMatch *int64 `json:"ifGenerationMatch,omitempty,string"`
+	} `json:"objectPreconditions"`
+}
+
+// checkComposeSource answers 404 for a source that is not there and 412 for
+// one whose generation does not match its ifGenerationMatch, as GCS does
+// before it composes anything.
+func (s *Server) checkComposeSource(bucketName string, source composeSource) *jsonResponse {
+	if source.Generation == 0 && source.ObjectPreconditions.IfGenerationMatch == nil {
+		return nil
+	}
+	obj, err := s.objectWithGenerationOnValidGeneration(bucketName, source.Name, strconv.FormatInt(source.Generation, 10))
+	// Calling Close before checking err is okay on objects.
+	obj.Close()
+	if err != nil {
+		return &jsonResponse{status: http.StatusNotFound}
+	}
+	if match := source.ObjectPreconditions.IfGenerationMatch; match != nil && *match != obj.Generation {
+		resp := errToJsonResponse(backend.PreConditionFailed)
+		return &resp
+	}
+	if source.Generation != 0 {
+		// The backend composes live objects only; refuse an older generation
+		// rather than compose the live one in its place.
+		live, err := s.GetObjectStreaming(bucketName, source.Name)
+		live.Close()
+		if err != nil || live.Generation != source.Generation {
+			return &jsonResponse{status: http.StatusNotImplemented, errorMessage: "composing a noncurrent generation is not supported"}
+		}
+	}
+	return nil
+}
+
 func (s *Server) composeObject(r *http.Request) jsonResponse {
 	vars := unescapeMuxVars(mux.Vars(r))
 	bucketName := vars["bucketName"]
 	destinationObject := vars["destinationObject"]
 
 	var composeRequest struct {
-		SourceObjects []struct {
-			Name string
-		}
-		Destination struct {
+		SourceObjects []composeSource
+		Destination   struct {
 			Bucket             string
 			ContentType        string
 			ContentEncoding    string
@@ -1547,6 +1584,11 @@ func (s *Server) composeObject(r *http.Request) jsonResponse {
 
 	if errResponse := s.checkPreconditions(r, bucketName, destinationObject); errResponse != nil {
 		return *errResponse
+	}
+	for _, source := range composeRequest.SourceObjects {
+		if errResponse := s.checkComposeSource(bucketName, source); errResponse != nil {
+			return *errResponse
+		}
 	}
 
 	backendObj, err := s.backend.ComposeObject(bucketName, sourceNames, destinationObject, composeRequest.Destination.Metadata, composeRequest.Destination.ContentType, composeRequest.Destination.ContentEncoding, composeRequest.Destination.ContentDisposition, composeRequest.Destination.ContentLanguage, composeRequest.Destination.CacheControl, composeRequest.Destination.StorageClass, acl)

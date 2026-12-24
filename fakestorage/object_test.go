@@ -24,6 +24,7 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/fsouza/fake-gcs-server/internal/checksum"
 	minio "github.com/minio/minio-go/v7"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
 
@@ -2892,6 +2893,76 @@ func TestServiceClientComposeObjectPredefinedACL(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertObjectACL(t, dst, "allUsers", "READER")
+	})
+}
+
+func TestServiceClientComposeObjectSourceConditions(t *testing.T) {
+	const bucketName = "compose-conditions-bucket"
+	objs := []Object{
+		{
+			ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "source1.txt"},
+			Content:     []byte("some content"),
+		},
+		{
+			ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "source2.txt"},
+			Content:     []byte("other content"),
+		},
+	}
+	runServersTest(t, runServersOptions{objs: objs}, func(t *testing.T, server *Server) {
+		client := server.Client()
+		bucket := client.Bucket(bucketName)
+		attrs, err := bucket.Object("source1.txt").Attrs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		generation := attrs.Generation
+
+		tests := []struct {
+			name       string
+			source     *storage.ObjectHandle
+			wantStatus int
+		}{
+			{
+				name:   "matching ifGenerationMatch",
+				source: bucket.Object("source1.txt").If(storage.Conditions{GenerationMatch: generation}),
+			},
+			{
+				name:       "wrong ifGenerationMatch",
+				source:     bucket.Object("source1.txt").If(storage.Conditions{GenerationMatch: generation + 1}),
+				wantStatus: http.StatusPreconditionFailed,
+			},
+			{
+				name:   "live generation",
+				source: bucket.Object("source1.txt").Generation(generation),
+			},
+			{
+				name:       "unknown generation",
+				source:     bucket.Object("source1.txt").Generation(generation + 1),
+				wantStatus: http.StatusNotFound,
+			},
+			{
+				name:       "missing source with ifGenerationMatch",
+				source:     bucket.Object("missing.txt").If(storage.Conditions{GenerationMatch: generation}),
+				wantStatus: http.StatusNotFound,
+			},
+		}
+		for _, test := range tests {
+			test := test
+			t.Run(test.name, func(t *testing.T) {
+				dst := bucket.Object("composed.txt")
+				_, err := dst.ComposerFrom(test.source, bucket.Object("source2.txt")).Run(context.Background())
+				if test.wantStatus == 0 {
+					if err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				var apiErr *googleapi.Error
+				if !errors.As(err, &apiErr) || apiErr.Code != test.wantStatus {
+					t.Fatalf("wrong error\nwant status %d\ngot  %v", test.wantStatus, err)
+				}
+			})
+		}
 	})
 }
 
