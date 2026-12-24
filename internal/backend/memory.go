@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -81,9 +82,25 @@ func (bm *bucketInMemory) addObject(obj Object) Object {
 
 func getNewGenerationIfZero(generation int64) int64 {
 	if generation == 0 {
-		return time.Now().UnixNano() / 1000
+		return newGeneration()
 	}
 	return generation
+}
+
+// lastGeneration is the generation most recently handed out by newGeneration.
+var lastGeneration atomic.Int64
+
+// newGeneration returns the current time in microseconds, or one more than the
+// last generation if the clock has not passed it. The clock alone can give two
+// writes the same generation, and the second would replace the first in place.
+func newGeneration() int64 {
+	for {
+		last := lastGeneration.Load()
+		next := max(time.Now().UnixMicro(), last+1)
+		if lastGeneration.CompareAndSwap(last, next) {
+			return next
+		}
+	}
 }
 
 // deleteObject removes the named object, archiving it where the bucket keeps
