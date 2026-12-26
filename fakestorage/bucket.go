@@ -21,7 +21,17 @@ import (
 )
 
 // https://cloud.google.com/storage/docs/buckets#naming
-var bucketRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*[a-z0-9]$`)
+const (
+	minBucketNameLength      = 3
+	maxBucketNameLength      = 222
+	maxBucketComponentLength = 63
+)
+
+// Each of the components that dots separate has to match.
+var (
+	bucketComponentRegexp = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]*[a-z0-9])?$`)
+	numberRegexp          = regexp.MustCompile(`^[0-9]+$`)
+)
 
 // CreateBucket creates a bucket inside the server, so any API calls that
 // require the bucket name will recognize this bucket.
@@ -259,8 +269,25 @@ func (s *Server) deleteBucket(r *http.Request) jsonResponse {
 }
 
 func validateBucketName(bucketName string) error {
-	if !bucketRegexp.MatchString(bucketName) {
-		return errors.New("invalid bucket name")
+	if len(bucketName) < minBucketNameLength || len(bucketName) > maxBucketNameLength {
+		return fmt.Errorf("invalid bucket name: must have %d to %d characters", minBucketNameLength, maxBucketNameLength)
+	}
+	components := strings.Split(bucketName, ".")
+	for _, component := range components {
+		if !bucketComponentRegexp.MatchString(component) {
+			return errors.New("invalid bucket name")
+		}
+		if len(component) > maxBucketComponentLength {
+			return fmt.Errorf("invalid bucket name: more than %d characters without a dot", maxBucketComponentLength)
+		}
+	}
+	// A name with dots is a domain name, whose last component is never a
+	// number. This covers IP addresses too.
+	if len(components) > 1 && numberRegexp.MatchString(components[len(components)-1]) {
+		return errors.New("invalid bucket name: contains a dot but is not a domain name")
+	}
+	if strings.HasPrefix(bucketName, "goog") || strings.Contains(bucketName, "google") || strings.Contains(bucketName, "g00gle") {
+		return errors.New("invalid bucket name: use of this name is restricted")
 	}
 	return nil
 }

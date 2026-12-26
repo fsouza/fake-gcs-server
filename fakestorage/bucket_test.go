@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -431,6 +432,19 @@ func TestServerClientBucketCreateValidation(t *testing.T) {
 		"don't even try",
 		"no/slashes/either",
 		"uppercaseNOTallowed",
+		"ab",
+		"two..dots",
+		"dot.-dash",
+		"dash-.dot",
+		"underscore_.dot",
+		"192.168.5.4",
+		"last.component.is.a.number.111",
+		strings.Repeat("x", 64),
+		"component.of.64." + strings.Repeat("x", 64),
+		strings.Repeat("xxxxxxxxx.", 22) + "com",
+		"goog-prefix",
+		"contains-google",
+		"contains-g00gle",
 	}
 
 	for _, bucketName := range bucketNames {
@@ -443,6 +457,28 @@ func TestServerClientBucketCreateValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerClientBucketCreateValidNames(t *testing.T) {
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		client := server.Client()
+		for _, bucketName := range []string{
+			"abc",
+			"123",
+			"double--dash",
+			"double__underscore",
+			"example.com",
+			"1.2.3.example",
+			"xgoog",
+			strings.Repeat("x", 63),
+			strings.Repeat("x", 63) + ".com",
+			strings.Repeat("xxxxxxxxx.", 21) + "xxxxxxxx.com",
+		} {
+			if err := client.Bucket(bucketName).Create(context.Background(), "whatever", nil); err != nil {
+				t.Errorf("%q: %v", bucketName, err)
+			}
+		}
+	})
 }
 
 func TestServerClientBucketAttrsNotFound(t *testing.T) {
