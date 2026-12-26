@@ -283,8 +283,12 @@ func TestServerClientDeleteBucket(t *testing.T) {
 		runServersTest(t, runServersOptions{objs: objs, enableFSBackend: true}, func(t *testing.T, server *Server) {
 			client := server.Client()
 			err := client.Bucket(bucketName).Delete(context.Background())
-			if err == nil {
-				t.Fatal(err)
+			var apiErr *googleapi.Error
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected a googleapi error, got %v", err)
+			}
+			if apiErr.Code != http.StatusConflict {
+				t.Errorf("wrong status\nwant %d\ngot  %d", http.StatusConflict, apiErr.Code)
 			}
 		})
 	})

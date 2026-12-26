@@ -249,7 +249,7 @@ func (s *Server) deleteBucket(r *http.Request) jsonResponse {
 		return jsonResponse{status: http.StatusNotFound}
 	}
 	if err == backend.BucketNotEmpty {
-		return jsonResponse{status: http.StatusPreconditionFailed, errorMessage: err.Error()}
+		return jsonResponse{status: http.StatusConflict, errorMessage: err.Error()}
 	}
 	if err != nil {
 		return jsonResponse{status: http.StatusInternalServerError, errorMessage: err.Error()}
