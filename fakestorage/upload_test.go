@@ -561,9 +561,7 @@ func TestServerClientObjectOperationsWithIfGenerationNotMatchPrecondition(t *tes
 		if err == nil {
 			t.Fatal("expected overwriting existing object to fail, but received no error")
 		}
-		if err.Error() != "googleapi: Error 412: Precondition failed, conditionNotMet" {
-			t.Errorf("expected HTTP 412 precondition failed error, but got %v", err)
-		}
+		assertFailedStatus(t, err, http.StatusNotModified)
 
 		secondReader, err := objHandle.NewReader(context.Background())
 		if err != nil {

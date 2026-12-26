@@ -1012,8 +1012,8 @@ func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 	if err != nil {
 		return jsonResponse{errorMessage: err.Error(), status: http.StatusBadRequest}
 	}
-	if !sourceConditions.ConditionsMet(obj.Generation) {
-		return errToJsonResponse(backend.PreConditionFailed)
+	if err := sourceConditions.Check(obj.Generation); err != nil {
+		return errToJsonResponse(err)
 	}
 	destinationConditions, err := parsePreconditions(r.URL.Query(), "")
 	if err != nil {

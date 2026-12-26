@@ -259,8 +259,8 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 		activeGeneration = existingObj.Generation
 	}
 
-	if !conditions.ConditionsMet(activeGeneration) {
-		return StreamingObject{}, PreConditionFailed
+	if err := conditions.Check(activeGeneration); err != nil {
+		return StreamingObject{}, err
 	}
 
 	path := filepath.Join(s.rootDir, url.PathEscape(obj.BucketName), obj.Name)

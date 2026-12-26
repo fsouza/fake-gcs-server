@@ -265,8 +265,8 @@ func (s *storageMemory) CreateObject(obj StreamingObject, conditions Conditions)
 	}
 	bufferedObj, err := obj.BufferedObject()
 	currentGeneration := findLastObjectGeneration(bufferedObj, bucketInMemory.activeObjects)
-	if !conditions.ConditionsMet(currentGeneration) {
-		return StreamingObject{}, PreConditionFailed
+	if err := conditions.Check(currentGeneration); err != nil {
+		return StreamingObject{}, err
 	}
 	if err != nil {
 		return StreamingObject{}, err
