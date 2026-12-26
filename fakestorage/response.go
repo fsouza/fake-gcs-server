@@ -169,6 +169,7 @@ type objectResponse struct {
 	MediaLink               string                 `json:"mediaLink,omitempty"`
 	Metageneration          string                 `json:"metageneration,omitempty"`
 	Retention               *objectRetention       `json:"retention,omitempty"`
+	ComponentCount          int64                  `json:"componentCount,omitempty"`
 }
 
 func newProjectedObjectResponse(obj ObjectAttrs, externalURL string, projection storage.Projection) objectResponse {
@@ -221,6 +222,7 @@ func newObjectResponse(obj ObjectAttrs, externalURL string) objectResponse {
 		MediaLink:               fmt.Sprintf("%s/download/storage/v1/b/%s/o/%s?alt=media", externalURL, url.PathEscape(obj.BucketName), url.PathEscape(obj.Name)),
 		Metageneration:          "1",
 		Retention:               retention,
+		ComponentCount:          obj.ComponentCount,
 	}
 }
 

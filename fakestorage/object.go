@@ -55,6 +55,9 @@ type ObjectAttrs struct {
 	Generation int64
 	Metadata   map[string]string
 	Retention  *storage.ObjectRetention
+	// ComponentCount is how many objects a composite object was composed of,
+	// zero for any other object. GCS gives a composite object no MD5.
+	ComponentCount int64
 }
 
 func (o *ObjectAttrs) id() string {
@@ -82,6 +85,7 @@ type jsonObject struct {
 	Generation         int64             `json:"generation,omitempty,string"`
 	Metadata           map[string]string `json:"metadata,omitempty"`
 	Retention          *jsonRetention    `json:"retention,omitempty"`
+	ComponentCount     int64             `json:"componentCount,omitempty"`
 }
 
 type jsonRetention struct {
@@ -110,6 +114,7 @@ func (o ObjectAttrs) MarshalJSON() ([]byte, error) {
 		CustomTime:         o.CustomTime,
 		Generation:         o.Generation,
 		Metadata:           o.Metadata,
+		ComponentCount:     o.ComponentCount,
 	}
 	temp.ACL = make([]aclRule, len(o.ACL))
 	for i, ACL := range o.ACL {
@@ -148,6 +153,7 @@ func (o *ObjectAttrs) UnmarshalJSON(data []byte) error {
 	o.Generation = temp.Generation
 	o.Metadata = temp.Metadata
 	o.CustomTime = temp.CustomTime
+	o.ComponentCount = temp.ComponentCount
 	o.ACL = make([]storage.ACLRule, len(temp.ACL))
 	for i, ACL := range temp.ACL {
 		o.ACL[i] = storage.ACLRule(ACL)
@@ -492,6 +498,7 @@ func toBackendObjects(objects []StreamingObject) []backend.StreamingObject {
 				Metadata:             o.Metadata,
 				RetentionMode:        retentionMode,
 				RetentionRetainUntil: retentionRetainUntil,
+				ComponentCount:       o.ComponentCount,
 			},
 			Content: o.Content,
 		})
@@ -534,6 +541,7 @@ func bufferedObjectsToBackendObjects(objects []Object) []backend.StreamingObject
 				Etag:                 o.Etag,
 				RetentionMode:        retentionMode,
 				RetentionRetainUntil: retentionRetainUntil,
+				ComponentCount:       o.ComponentCount,
 			},
 			Content: o.Content,
 		})
@@ -573,6 +581,7 @@ func fromBackendObjects(objects []backend.StreamingObject) []StreamingObject {
 				Generation:         o.Generation,
 				Metadata:           o.Metadata,
 				Retention:          retention,
+				ComponentCount:     o.ComponentCount,
 			},
 			Content: o.Content,
 		})
@@ -611,6 +620,7 @@ func fromBackendObjectsAttrs(objectAttrs []backend.ObjectAttrs) []ObjectAttrs {
 			Generation:         o.Generation,
 			Metadata:           o.Metadata,
 			Retention:          retention,
+			ComponentCount:     o.ComponentCount,
 		})
 	}
 	return oattrs
@@ -1063,6 +1073,7 @@ func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 			BucketName:         dstBucket,
 			Name:               vars["destinationObject"],
 			ACL:                dstACL,
+			ComponentCount:     obj.ComponentCount,
 			ContentType:        metadata.ContentType,
 			ContentEncoding:    metadata.ContentEncoding,
 			ContentDisposition: metadata.ContentDisposition,
@@ -1159,7 +1170,11 @@ func (s *Server) downloadObject(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	w.Header().Set("X-Goog-Generation", strconv.FormatInt(obj.Generation, 10))
-	w.Header().Set("X-Goog-Hash", fmt.Sprintf("crc32c=%s,md5=%s", obj.Crc32c, obj.Md5Hash))
+	hash := "crc32c=" + obj.Crc32c
+	if obj.Md5Hash != "" {
+		hash += ",md5=" + obj.Md5Hash
+	}
+	w.Header().Set("X-Goog-Hash", hash)
 	w.Header().Set("X-Goog-Stored-Content-Length", strconv.FormatInt(storedSize, 10))
 	w.Header().Set("Last-Modified", obj.Updated.Format(http.TimeFormat))
 	w.Header().Set("ETag", fmt.Sprintf("%q", obj.Etag))
