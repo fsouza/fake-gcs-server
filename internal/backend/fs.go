@@ -285,11 +285,15 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 	if obj.Crc32c == "" {
 		obj.Crc32c = hasher.EncodedCrc32cChecksum()
 	}
-	if obj.Md5Hash == "" {
+	// GCS gives a composite object no MD5, so its ETag must not pass for one
+	if obj.Md5Hash == "" && obj.ComponentCount == 0 {
 		obj.Md5Hash = hasher.EncodedMd5Hash()
 	}
 	if obj.Etag == "" {
 		obj.Etag = obj.Md5Hash
+	}
+	if obj.Etag == "" {
+		obj.Etag = obj.Crc32c
 	}
 	if obj.StorageClass == "" {
 		obj.StorageClass = "STANDARD"
@@ -522,6 +526,7 @@ func (s *storageFS) ComposeObject(bucketName string, objectNames []string, desti
 
 	dest.Content = concatObjectReaders(sourceObjects)
 	dest.Metadata = metadata
+	dest.ComponentCount = componentsOf(sourceObjects)
 
 	result, err := s.CreateObject(dest, NoConditions{})
 	if err != nil {

@@ -36,6 +36,19 @@ type ObjectAttrs struct {
 	Generation           int64
 	RetentionMode        string
 	RetentionRetainUntil string
+	// ComponentCount is how many objects a composite object was composed of,
+	// zero for any other object.
+	ComponentCount int64
+}
+
+// componentsOf returns the ComponentCount of an object composed of the
+// sources, where each counts for the components it was itself composed of.
+func componentsOf(sources []StreamingObject) int64 {
+	var count int64
+	for _, source := range sources {
+		count += max(source.ComponentCount, 1)
+	}
+	return count
 }
 
 // ID is used for comparing objects.

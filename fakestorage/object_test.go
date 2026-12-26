@@ -2762,7 +2762,6 @@ func TestServiceClientComposeObject(t *testing.T) {
 				}
 
 				expectedChecksum := uint32Checksum([]byte(test.expectedContent))
-				expectedHash := checksum.MD5Hash([]byte(test.expectedContent))
 
 				if attrs.Bucket != test.bucketName {
 					t.Errorf("wrong bucket in compose object attrs\nwant %q\ngot  %q", test.bucketName, attrs.Bucket)
@@ -2794,8 +2793,11 @@ func TestServiceClientComposeObject(t *testing.T) {
 				if then.After(attrs.Updated) {
 					t.Errorf("wrong updated time\nwant > %v\ngot:   %v", then, attrs.Updated)
 				}
-				if !bytes.Equal(attrs.MD5, expectedHash) {
-					t.Errorf("wrong hash returned\nwant %d\ngot   %d", hash, attrs.MD5)
+				if len(attrs.MD5) != 0 {
+					t.Errorf("composite object has an MD5: %x", attrs.MD5)
+				}
+				if attrs.ComponentCount != int64(len(sourceObjects)) {
+					t.Errorf("wrong component count\nwant %d\ngot  %d", len(sourceObjects), attrs.ComponentCount)
 				}
 				obj, err := server.GetObject(test.bucketName, test.destObjectName)
 				if err != nil {
@@ -2807,8 +2809,8 @@ func TestServiceClientComposeObject(t *testing.T) {
 				if expect := checksum.EncodedChecksum(uint32ToBytes(expectedChecksum)); expect != obj.Crc32c {
 					t.Errorf("wrong checksum on object\nwant %s\ngot  %s", expect, obj.Crc32c)
 				}
-				if expect := checksum.EncodedHash(expectedHash); expect != obj.Md5Hash {
-					t.Errorf("wrong hash on object\nwant %s\ngot  %s", expect, obj.Md5Hash)
+				if obj.Md5Hash != "" {
+					t.Errorf("composite object has an MD5: %s", obj.Md5Hash)
 				}
 				if obj.ContentDisposition != contentDisposition {
 					t.Errorf("wrong content disposition\nwant %q\ngot  %q", contentDisposition, obj.ContentDisposition)
@@ -2892,6 +2894,105 @@ func TestServiceClientComposeObjectPredefinedACL(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertObjectACL(t, dst, "allUsers", "READER")
+	})
+}
+
+func TestServiceClientCompositeObjectAttrs(t *testing.T) {
+	const bucketName = "composite-bucket"
+	objs := []Object{
+		{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "a"}, Content: []byte("a")},
+		{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "b"}, Content: []byte("b")},
+	}
+	runServersTest(t, runServersOptions{objs: objs, enableFSBackend: true}, func(t *testing.T, server *Server) {
+		ctx := context.Background()
+		bucket := server.Client().Bucket(bucketName)
+		check := func(name string, expectedCount int64) {
+			t.Helper()
+			attrs, err := bucket.Object(name).Attrs(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attrs.ComponentCount != expectedCount {
+				t.Errorf("%s: wrong component count\nwant %d\ngot  %d", name, expectedCount, attrs.ComponentCount)
+			}
+			if composite := expectedCount != 0; composite != (len(attrs.MD5) == 0) {
+				t.Errorf("%s: composite %v, but MD5 %x", name, composite, attrs.MD5)
+			}
+			if attrs.Etag == "" {
+				t.Errorf("%s: no ETag", name)
+			}
+		}
+
+		if _, err := bucket.Object("two").ComposerFrom(bucket.Object("a"), bucket.Object("b")).Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("a", 0)
+		check("two", 2)
+
+		// A composite source counts for each of its components
+		if _, err := bucket.Object("three").ComposerFrom(bucket.Object("two"), bucket.Object("a")).Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("three", 3)
+
+		// A copy and a change of metadata keep the count
+		if _, err := bucket.Object("copy").CopierFrom(bucket.Object("three")).Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("copy", 3)
+		if _, err := bucket.Object("three").Update(ctx, storage.ObjectAttrsToUpdate{ContentType: "text/plain"}); err != nil {
+			t.Fatal(err)
+		}
+		check("three", 3)
+
+		// Writing over one does not
+		w := bucket.Object("three").NewWriter(ctx)
+		if _, err := w.Write([]byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		check("three", 0)
+
+		req, err := http.NewRequest(http.MethodGet, server.URL()+"/storage/v1/b/"+bucketName+"/o/two?alt=media", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.HTTPClient().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if hash := resp.Header.Get("X-Goog-Hash"); !strings.HasPrefix(hash, "crc32c=") || strings.Contains(hash, "md5") {
+			t.Errorf("wrong X-Goog-Hash: %q", hash)
+		}
+	})
+}
+
+func TestServiceClientCompositeObjectACL(t *testing.T) {
+	const bucketName = "composite-acl-bucket"
+	objs := []Object{
+		{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "a"}, Content: []byte("a")},
+	}
+	// The filesystem backend cannot change the ACL of an object
+	runServersTest(t, runServersOptions{objs: objs}, func(t *testing.T, server *Server) {
+		ctx := context.Background()
+		bucket := server.Client().Bucket(bucketName)
+		composed := bucket.Object("composed")
+		if _, err := composed.ComposerFrom(bucket.Object("a"), bucket.Object("a")).Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := composed.ACL().Set(ctx, storage.AllUsers, storage.RoleReader); err != nil {
+			t.Fatal(err)
+		}
+		attrs, err := composed.Attrs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attrs.ComponentCount != 2 || len(attrs.MD5) != 0 {
+			t.Errorf("wrong component count or MD5\nwant 2 and none\ngot  %d and %x", attrs.ComponentCount, attrs.MD5)
+		}
 	})
 }
 

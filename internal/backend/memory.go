@@ -41,11 +41,15 @@ func (bm *bucketInMemory) addObject(obj Object) Object {
 	if obj.Crc32c == "" {
 		obj.Crc32c = checksum.EncodedCrc32cChecksum(obj.Content)
 	}
-	if obj.Md5Hash == "" {
+	// GCS gives a composite object no MD5, so its ETag must not pass for one
+	if obj.Md5Hash == "" && obj.ComponentCount == 0 {
 		obj.Md5Hash = checksum.EncodedMd5Hash(obj.Content)
 	}
 	if obj.Etag == "" {
 		obj.Etag = obj.Md5Hash
+	}
+	if obj.Etag == "" {
+		obj.Etag = obj.Crc32c
 	}
 	if obj.Size == 0 {
 		obj.Size = int64(len(obj.Content))
@@ -407,6 +411,7 @@ func (s *storageMemory) UpdateObject(bucketName, objectName string, attrsToUpdat
 
 func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentEncoding string, contentDisposition string, contentLanguage string, cacheControl string, storageClass string, acl []storage.ACLRule) (StreamingObject, error) {
 	var data []byte
+	var sources []StreamingObject
 	for _, n := range objectNames {
 		obj, err := s.GetObject(bucketName, n)
 		if err != nil {
@@ -417,6 +422,7 @@ func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, d
 			return StreamingObject{}, err
 		}
 		data = append(data, objectContent...)
+		sources = append(sources, obj)
 	}
 
 	var dest Object
@@ -450,6 +456,7 @@ func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, d
 	dest.Content = data
 	dest.Crc32c = ""
 	dest.Md5Hash = ""
+	dest.ComponentCount = componentsOf(sources)
 	dest.Etag = ""
 	dest.Size = 0
 	dest.Metadata = metadata
