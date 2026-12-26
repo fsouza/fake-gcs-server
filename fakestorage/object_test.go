@@ -2619,6 +2619,44 @@ func TestParseRangeRequest(t *testing.T) {
 	}
 }
 
+func TestServiceClientComposeObjectSourceErrors(t *testing.T) {
+	const bucketName = "compose-errors-bucket"
+	objs := []Object{
+		{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "source.txt"}, Content: []byte("some content")},
+	}
+	runServersTest(t, runServersOptions{objs: objs, enableFSBackend: true}, func(t *testing.T, server *Server) {
+		for _, test := range []struct {
+			name       string
+			bucketName string
+			query      string
+			body       string
+			expected   int
+		}{
+			{"no list of sources", bucketName, "", `{}`, http.StatusBadRequest},
+			{"empty list of sources", bucketName, "", `{"sourceObjects":[]}`, http.StatusBadRequest},
+			{"source without a name", bucketName, "", `{"sourceObjects":[{}]}`, http.StatusBadRequest},
+			{"missing source", bucketName, "", `{"sourceObjects":[{"name":"source.txt"},{"name":"missing.txt"}]}`, http.StatusNotFound},
+			{"missing source and failed precondition", bucketName, "?ifGenerationMatch=1", `{"sourceObjects":[{"name":"missing.txt"}]}`, http.StatusNotFound},
+			{"missing bucket", "missing-bucket", "", `{"sourceObjects":[{"name":"source.txt"}]}`, http.StatusNotFound},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				url := fmt.Sprintf("%s/storage/v1/b/%s/o/dest.txt/compose%s", server.URL(), test.bucketName, test.query)
+				resp, err := server.HTTPClient().Post(url, "application/json", strings.NewReader(test.body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != test.expected {
+					t.Errorf("wrong status\nwant %d\ngot  %d", test.expected, resp.StatusCode)
+				}
+				if _, err := server.GetObject(test.bucketName, "dest.txt"); err == nil {
+					t.Error("the destination was written despite the error")
+				}
+			})
+		}
+	})
+}
+
 func TestServiceClientComposeObject(t *testing.T) {
 	const (
 		source1Content     = "some content"
