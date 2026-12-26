@@ -7,14 +7,17 @@ package backend
 
 import "cloud.google.com/go/storage"
 
+// Conditions decides whether an object may be written over the one of the
+// given generation, zero meaning none. It returns nil when it may and
+// otherwise PreConditionFailed or NotModified, whichever GCS answers.
 type Conditions interface {
-	ConditionsMet(activeGeneration int64) bool
+	Check(activeGeneration int64) error
 }
 
 type NoConditions struct{}
 
-func (NoConditions) ConditionsMet(int64) bool {
-	return true
+func (NoConditions) Check(int64) error {
+	return nil
 }
 
 // Storage is the generic interface for implementing the backend storage of the
@@ -46,4 +49,5 @@ const (
 	BucketNotFound     = Error("bucket not found")
 	BucketNotEmpty     = Error("bucket must be empty prior to deletion")
 	PreConditionFailed = Error("Precondition failed")
+	NotModified        = Error("Not modified")
 )

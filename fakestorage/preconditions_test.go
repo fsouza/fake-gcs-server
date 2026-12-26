@@ -7,8 +7,10 @@ package fakestorage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/storage"
@@ -17,6 +19,11 @@ import (
 
 func assertPreconditionFailed(t *testing.T, err error) {
 	t.Helper()
+	assertFailedStatus(t, err, http.StatusPreconditionFailed)
+}
+
+func assertFailedStatus(t *testing.T, err error, expected int) {
+	t.Helper()
 	if err == nil {
 		t.Fatal("expected the precondition to fail, got no error")
 	}
@@ -24,8 +31,8 @@ func assertPreconditionFailed(t *testing.T, err error) {
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("expected a googleapi error, got %v", err)
 	}
-	if apiErr.Code != http.StatusPreconditionFailed {
-		t.Errorf("wrong status\nwant %d\ngot  %d", http.StatusPreconditionFailed, apiErr.Code)
+	if apiErr.Code != expected {
+		t.Errorf("wrong status\nwant %d\ngot  %d", expected, apiErr.Code)
 	}
 }
 
@@ -82,7 +89,7 @@ func TestServerObjectDeletePreconditions(t *testing.T) {
 		t.Run("generation that must not match", func(t *testing.T) {
 			handle, generation := seedObject(t, server, bucketName, "delete-generation-not-match.txt")
 			err := handle.If(storage.Conditions{GenerationNotMatch: generation}).Delete(ctx)
-			assertPreconditionFailed(t, err)
+			assertFailedStatus(t, err, http.StatusNotModified)
 			if _, err := handle.Attrs(ctx); err != nil {
 				t.Errorf("object went away despite the failed precondition: %v", err)
 			}
@@ -225,6 +232,100 @@ func TestServerObjectComposePreconditions(t *testing.T) {
 			}
 			if _, err := destination.Attrs(ctx); err != nil {
 				t.Errorf("destination was not composed though its precondition held: %v", err)
+			}
+		})
+	})
+}
+
+// A not-match condition that fails is a 304 for GCS, on a write as on a read.
+func TestServerObjectWriteNotModified(t *testing.T) {
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "some-bucket"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
+		handle, generation := seedObject(t, server, bucketName, "object.txt")
+		seedObject(t, server, bucketName, "other.txt")
+
+		do := func(t *testing.T, method, url, contentType, body string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequest(method, url, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", contentType)
+			resp, err := server.HTTPClient().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp
+		}
+		upload := server.URL() + "/upload/storage/v1/b/" + bucketName + "/o?name=object.txt&uploadType="
+		object := server.URL() + "/storage/v1/b/" + bucketName + "/o/object.txt"
+		requests := []struct {
+			name string
+			// Source where the conditions are on the source of a copy
+			prefix string
+			send   func(t *testing.T, query string) *http.Response
+		}{
+			{"media upload", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPost, upload+"media&"+query, "text/plain", "new")
+			}},
+			{"multipart upload", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPost, upload+"multipart&"+query, "multipart/related; boundary=x",
+					"--x\r\nContent-Type: application/json\r\n\r\n{}\r\n--x\r\nContent-Type: text/plain\r\n\r\nnew\r\n--x--")
+			}},
+			{"resumable upload", "", func(t *testing.T, query string) *http.Response {
+				resp := do(t, http.MethodPost, upload+"resumable&"+query, "application/json", "{}")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("starting the upload: %s", resp.Status)
+				}
+				return do(t, http.MethodPut, resp.Header.Get("Location"), "text/plain", "new")
+			}},
+			{"patch", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPatch, object+"?"+query, "application/json", `{"contentType":"a/b"}`)
+			}},
+			{"update", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPut, object+"?"+query, "application/json", `{"contentType":"a/b"}`)
+			}},
+			{"delete", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodDelete, object+"?"+query, "", "")
+			}},
+			{"rewrite to", "", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPost, strings.Replace(object, "object.txt", "other.txt", 1)+"/rewriteTo/b/"+bucketName+"/o/object.txt?"+query, "application/json", "")
+			}},
+			{"rewrite from", "Source", func(t *testing.T, query string) *http.Response {
+				return do(t, http.MethodPost, object+"/rewriteTo/b/"+bucketName+"/o/copy.txt?"+query, "application/json", "")
+			}},
+		}
+		for _, request := range requests {
+			t.Run(request.name, func(t *testing.T) {
+				for _, test := range []struct {
+					query    string
+					expected int
+				}{
+					{fmt.Sprintf("if%sGenerationNotMatch=%d", request.prefix, generation), http.StatusNotModified},
+					{fmt.Sprintf("if%sMetagenerationNotMatch=1", request.prefix), http.StatusNotModified},
+					{fmt.Sprintf("if%sMetagenerationMatch=9", request.prefix), http.StatusPreconditionFailed},
+					{fmt.Sprintf("if%[1]sMetagenerationMatch=9&if%[1]sGenerationNotMatch=%[2]d", request.prefix, generation), http.StatusPreconditionFailed},
+				} {
+					if resp := request.send(t, test.query); resp.StatusCode != test.expected {
+						t.Errorf("%s: wrong status\nwant %d\ngot  %d", test.query, test.expected, resp.StatusCode)
+					}
+				}
+				attrs, err := handle.Attrs(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if attrs.Generation != generation || attrs.ContentType != "text/plain" {
+					t.Errorf("the object was written despite the failed preconditions: %+v", attrs)
+				}
+			})
+		}
+
+		t.Run("object that does not exist", func(t *testing.T) {
+			resp := do(t, http.MethodPost, strings.Replace(upload, "object.txt", "missing.txt", 1)+"media&ifGenerationNotMatch=0", "text/plain", "new")
+			if resp.StatusCode != http.StatusPreconditionFailed {
+				t.Errorf("wrong status\nwant %d\ngot  %d", http.StatusPreconditionFailed, resp.StatusCode)
 			}
 		})
 	})

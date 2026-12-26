@@ -20,8 +20,8 @@ import (
 const objectMetageneration = 1
 
 // preconditions holds the ifGenerationMatch family a request may name. GCS
-// evaluates them against the object the request addresses and answers 412
-// when one does not hold, generation zero standing for an object that is not
+// evaluates them against the object the request addresses and refuses the
+// request when one does not hold, generation zero standing for an object that is not
 // there -- which is how a caller asks to create one and no more.
 type preconditions struct {
 	ifGenerationMatch        *int64
@@ -37,9 +37,7 @@ func (p preconditions) empty() bool {
 }
 
 // ConditionsMet reports whether every condition holds for an object of the
-// given generation, zero meaning none. It satisfies backend.Conditions, so
-// the paths that create an object can hand it down and have it answered where
-// the object is published rather than a moment beforehand.
+// given generation, zero meaning none.
 func (p preconditions) ConditionsMet(activeGeneration int64) bool {
 	if p.ifGenerationMatch != nil && *p.ifGenerationMatch != activeGeneration {
 		return false
@@ -58,6 +56,27 @@ func (p preconditions) ConditionsMet(activeGeneration int64) bool {
 		return false
 	}
 	return true
+}
+
+// Check returns nil when every condition holds for an object of the given
+// generation and otherwise the error that says how GCS answers: a not-match
+// condition that fails is a 304, on a write as on a read, unless a match
+// condition fails too or there is no object to be unmodified. It satisfies
+// backend.Conditions, so the paths that create an object can hand it down and
+// have it answered where the object is published rather than a moment
+// beforehand.
+func (p preconditions) Check(activeGeneration int64) error {
+	if p.ConditionsMet(activeGeneration) {
+		return nil
+	}
+	match := preconditions{
+		ifGenerationMatch:     p.ifGenerationMatch,
+		ifMetagenerationMatch: p.ifMetagenerationMatch,
+	}
+	if activeGeneration != 0 && match.ConditionsMet(activeGeneration) {
+		return backend.NotModified
+	}
+	return backend.PreConditionFailed
 }
 
 // parsePreconditions reads the conditions a request names. The prefix picks
@@ -105,8 +124,8 @@ func (s *Server) checkPreconditions(r *http.Request, bucketName, objectName stri
 		generation = obj.Generation
 		obj.Close()
 	}
-	if !conditions.ConditionsMet(generation) {
-		response := errToJsonResponse(backend.PreConditionFailed)
+	if err := conditions.Check(generation); err != nil {
+		response := errToJsonResponse(err)
 		return &response
 	}
 	return nil
