@@ -991,6 +991,9 @@ func (s *Server) setObjectACL(r *http.Request) jsonResponse {
 
 func (s *Server) rewriteObject(r *http.Request) jsonResponse {
 	vars := unescapeMuxVars(mux.Vars(r))
+	if err := validateObjectName(vars["destinationObject"]); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 	obj, err := s.objectWithGenerationOnValidGeneration(vars["sourceBucket"], vars["sourceObject"], r.FormValue("sourceGeneration"))
 	// Calling Close before checking err is okay on objects, and the object
 	// may need to be closed whether or not there's an error.
@@ -1494,10 +1497,32 @@ func (s *Server) updateObject(r *http.Request) jsonResponse {
 	return jsonResponse{data: fromBackendObjects([]backend.StreamingObject{backendObj})[0]}
 }
 
+const maxObjectNameLength = 1024
+
+// validateObjectName reports whether an object can be created with the name.
+//
+// https://cloud.google.com/storage/docs/objects#naming
+func validateObjectName(name string) error {
+	switch {
+	case name == "." || name == "..":
+		return fmt.Errorf("invalid object name: %q", name)
+	case len(name) > maxObjectNameLength:
+		return fmt.Errorf("invalid object name: %d bytes exceeds the maximum of %d", len(name), maxObjectNameLength)
+	case strings.ContainsAny(name, "\r\n"):
+		return fmt.Errorf("invalid object name: %q contains a line break", name)
+	case strings.HasPrefix(name, ".well-known/acme-challenge/"):
+		return errors.New("invalid object name: ACME HTTP challenges are not supported")
+	}
+	return nil
+}
+
 func (s *Server) composeObject(r *http.Request) jsonResponse {
 	vars := unescapeMuxVars(mux.Vars(r))
 	bucketName := vars["bucketName"]
 	destinationObject := vars["destinationObject"]
+	if err := validateObjectName(destinationObject); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 
 	var composeRequest struct {
 		SourceObjects []struct {

@@ -197,6 +197,10 @@ func (s *Server) handleBodyBasedResumableUpload(r *http.Request, body *resumable
 		return jsonResponse{status: http.StatusNotFound}
 	}
 
+	if err := validateObjectName(body.Name); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
+
 	// Parse customTime if present
 	var customTime time.Time
 	if body.CustomTime != "" {
@@ -316,6 +320,9 @@ func (s *Server) insertFormObject(r *http.Request) xmlResponse {
 	if name == "" {
 		return xmlResponse{errorMessage: "missing key", status: http.StatusBadRequest}
 	}
+	if err := validateObjectName(name); err != nil {
+		return xmlResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 	var predefinedACL string
 	if acls, ok := r.MultipartForm.Value["acl"]; ok {
 		predefinedACL = acls[0]
@@ -411,6 +418,9 @@ func (s *Server) simpleUpload(bucketName string, r *http.Request) jsonResponse {
 			errorMessage: "name is required for simple uploads",
 		}
 	}
+	if err := validateObjectName(name); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 
 	metaData := make(map[string]string)
 	for key := range r.Header {
@@ -459,6 +469,9 @@ func (s notImplementedSeeker) Seek(offset int64, whence int) (int64, error) {
 func (s *Server) signedUpload(bucketName string, r *http.Request) jsonResponse {
 	defer r.Body.Close()
 	name := unescapeMuxVars(mux.Vars(r))["objectName"]
+	if err := validateObjectName(name); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 	predefinedACL := r.URL.Query().Get("predefinedAcl")
 	contentEncoding := r.URL.Query().Get("contentEncoding")
 	customTime := r.URL.Query().Get("customTime")
@@ -559,6 +572,9 @@ func (s *Server) multipartUpload(bucketName string, r *http.Request) jsonRespons
 	if objName == "" {
 		objName = metadata.Name
 	}
+	if err := validateObjectName(objName); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 	if contentEncoding == "" {
 		contentEncoding = metadata.ContentEncoding
 	}
@@ -627,6 +643,9 @@ func (s *Server) resumableUpload(bucketName string, r *http.Request) jsonRespons
 	objName := r.URL.Query().Get("name")
 	if objName == "" {
 		objName = metadata.Name
+	}
+	if err := validateObjectName(objName); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
 	}
 	if contentEncoding == "" {
 		contentEncoding = metadata.ContentEncoding

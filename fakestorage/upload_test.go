@@ -15,6 +15,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -2127,4 +2128,78 @@ func TestServerClientSimpleUploadIfGenerationMatch(t *testing.T) {
 	if string(obj.Content) != "v4" {
 		t.Fatalf("content after successful conditional write: want %q, got %q", "v4", string(obj.Content))
 	}
+}
+
+func TestServerObjectNameValidation(t *testing.T) {
+	const bucketName = "names-bucket"
+	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
+		server.CreateObject(Object{ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: "source"}, Content: []byte("content")})
+		post := func(t *testing.T, path, contentType, body string) int {
+			t.Helper()
+			resp, err := server.HTTPClient().Post(server.URL()+path, contentType, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		uploads := "/upload/storage/v1/b/" + bucketName + "/o?uploadType="
+		objects := "/storage/v1/b/" + bucketName + "/o/"
+		requests := []struct {
+			name string
+			send func(t *testing.T, name string) int
+		}{
+			{"media upload", func(t *testing.T, name string) int {
+				return post(t, uploads+"media&name="+url.QueryEscape(name), "text/plain", "content")
+			}},
+			{"multipart upload", func(t *testing.T, name string) int {
+				metadata, err := json.Marshal(map[string]string{"name": name})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return post(t, uploads+"multipart", "multipart/related; boundary=x",
+					"--x\r\nContent-Type: application/json\r\n\r\n"+string(metadata)+"\r\n--x\r\nContent-Type: text/plain\r\n\r\ncontent\r\n--x--")
+			}},
+			{"resumable upload", func(t *testing.T, name string) int {
+				return post(t, uploads+"resumable&name="+url.QueryEscape(name), "application/json", "{}")
+			}},
+			{"rewrite", func(t *testing.T, name string) int {
+				return post(t, objects+"source/rewriteTo/b/"+bucketName+"/o/"+url.PathEscape(name), "application/json", "")
+			}},
+			{"compose", func(t *testing.T, name string) int {
+				return post(t, objects+url.PathEscape(name)+"/compose", "application/json", `{"sourceObjects":[{"name":"source"}]}`)
+			}},
+		}
+		tests := []struct {
+			description string
+			objectName  string
+			expected    int
+			// a path cannot hold the name, as clients resolve it away
+			notInPath bool
+		}{
+			{"dot", ".", http.StatusBadRequest, true},
+			{"two dots", "..", http.StatusBadRequest, true},
+			{"line feed", "a\nb", http.StatusBadRequest, false},
+			{"carriage return", "a\rb", http.StatusBadRequest, false},
+			{"ACME challenge", ".well-known/acme-challenge/token", http.StatusBadRequest, false},
+			{"1025 bytes", strings.Repeat("x", 1025), http.StatusBadRequest, false},
+			{"1025 bytes in 343 characters", strings.Repeat("\u20ac", 341) + "xx", http.StatusBadRequest, false},
+			{"1024 bytes", strings.Repeat("x", 1024), http.StatusOK, false},
+			{"dots within", "a/../b", http.StatusOK, false},
+			{"tab", "a\tb", http.StatusOK, false},
+			{"ACME challenge elsewhere", "a/.well-known/acme-challenge/token", http.StatusOK, false},
+		}
+		for _, request := range requests {
+			t.Run(request.name, func(t *testing.T) {
+				for _, test := range tests {
+					if test.notInPath && (request.name == "rewrite" || request.name == "compose") {
+						continue
+					}
+					if status := request.send(t, test.objectName); status != test.expected {
+						t.Errorf("%s: wrong status\nwant %d\ngot  %d", test.description, test.expected, status)
+					}
+				}
+			})
+		}
+	})
 }
