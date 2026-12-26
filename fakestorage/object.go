@@ -1534,7 +1534,28 @@ func (s *Server) composeObject(r *http.Request) jsonResponse {
 
 	sourceNames := make([]string, 0, len(composeRequest.SourceObjects))
 	for _, n := range composeRequest.SourceObjects {
-		sourceNames = append(sourceNames, n.Name)
+		if n.Name != "" {
+			sourceNames = append(sourceNames, n.Name)
+		}
+	}
+	if len(sourceNames) == 0 || len(sourceNames) != len(composeRequest.SourceObjects) {
+		return jsonResponse{
+			status:       http.StatusBadRequest,
+			errorMessage: "You must provide at least one source component.",
+		}
+	}
+
+	// GCS looks for the sources before it evaluates the preconditions on the
+	// destination.
+	for _, name := range sourceNames {
+		source, err := s.backend.GetObject(bucketName, name)
+		if err != nil {
+			return jsonResponse{
+				status:       http.StatusNotFound,
+				errorMessage: fmt.Sprintf("No such object: %s/%s", bucketName, name),
+			}
+		}
+		source.Close()
 	}
 
 	// Absent, the destination keeps whatever ACL it already had, which for a
