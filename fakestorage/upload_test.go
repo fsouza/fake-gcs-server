@@ -15,6 +15,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
@@ -940,6 +941,126 @@ func TestServerClientSignedUpload(t *testing.T) {
 		t.Errorf("wrong metadata\nwant %q\ngot  %q", want, obj.Metadata)
 	}
 	checkChecksum(t, []byte(data), obj)
+}
+
+func TestServerClientSignedUploadContentLengthRange(t *testing.T) {
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "some-bucket"
+		const original = "original content"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
+
+		for _, test := range []struct {
+			name       string
+			header     string
+			size       int
+			wantStatus int
+		}{
+			{"no header", "", 5, http.StatusOK},
+			{"exact size", "5,5", 5, http.StatusOK},
+			{"exact size, one byte under", "5,5", 4, http.StatusBadRequest},
+			{"exact size, one byte over", "5,5", 6, http.StatusBadRequest},
+			{"lower end", "3,7", 3, http.StatusOK},
+			{"upper end", "3,7", 7, http.StatusOK},
+			{"one byte under", "3,7", 2, http.StatusBadRequest},
+			{"one byte over", "3,7", 8, http.StatusBadRequest},
+			{"empty body in range", "0,7", 0, http.StatusOK},
+			{"empty body out of range", "1,7", 0, http.StatusBadRequest},
+			{"largest maximum", "0,9223372036854775807", 5, http.StatusOK},
+			{"not numbers", "a,b", 5, http.StatusBadRequest},
+			{"no maximum", "5", 5, http.StatusBadRequest},
+			{"empty maximum", "5,", 5, http.StatusBadRequest},
+			{"negative minimum", "-1,5", 5, http.StatusBadRequest},
+			{"three values", "1,5,9", 5, http.StatusBadRequest},
+			{"minimum over maximum", "7,3", 5, http.StatusBadRequest},
+		} {
+			for _, chunked := range []bool{false, true} {
+				for _, exists := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/chunked=%t/exists=%t", test.name, chunked, exists), func(t *testing.T) {
+						objectName := fmt.Sprintf("%s-%t-%t.txt", strings.ReplaceAll(test.name, " ", "-"), chunked, exists)
+						if exists {
+							server.CreateObject(Object{
+								ObjectAttrs: ObjectAttrs{BucketName: bucketName, Name: objectName},
+								Content:     []byte(original),
+							})
+						}
+						uploaded := strings.Repeat("x", test.size)
+						var body io.Reader = strings.NewReader(uploaded)
+						if chunked {
+							// Hide the type http.NewRequest takes the length from.
+							body = io.MultiReader(body)
+						}
+						req, err := http.NewRequest(http.MethodPut, server.PublicURL()+"/"+bucketName+"/"+objectName+"?X-Goog-Algorithm=GOOG4-RSA-SHA256", body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if test.header != "" {
+							req.Header.Set("x-goog-content-length-range", test.header)
+						}
+						resp, err := server.HTTPClient().Do(req)
+						if err != nil {
+							t.Fatal(err)
+						}
+						resp.Body.Close()
+						if resp.StatusCode != test.wantStatus {
+							t.Errorf("wrong status\nwant %d\ngot  %d", test.wantStatus, resp.StatusCode)
+						}
+
+						obj, err := server.GetObject(bucketName, objectName)
+						if test.wantStatus != http.StatusOK && !exists {
+							if err == nil {
+								t.Errorf("a refused upload stored %q", obj.Content)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := uploaded
+						if test.wantStatus != http.StatusOK {
+							want = original
+						}
+						if string(obj.Content) != want {
+							t.Errorf("wrong content\nwant %q\ngot  %q", want, obj.Content)
+						}
+					})
+				}
+			}
+		}
+	})
+}
+
+func TestServerSignedUploadStopsReadingOversizedBody(t *testing.T) {
+	server, err := NewServerWithOptions(Options{NoListener: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	server.CreateBucketWithOpts(CreateBucketOpts{Name: "some-bucket"})
+	const size = 1 << 20
+
+	for _, test := range []struct {
+		name          string
+		contentLength int64
+		maxRead       int
+	}{
+		{"declared size", size, 0},
+		{"chunked", -1, 6},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := strings.NewReader(strings.Repeat("x", size))
+			req := httptest.NewRequest(http.MethodPut, server.PublicURL()+"/some-bucket/object.txt?X-Goog-Algorithm=GOOG4-RSA-SHA256", body)
+			req.ContentLength = test.contentLength
+			req.Header.Set("x-goog-content-length-range", "5,5")
+			resp := httptest.NewRecorder()
+			server.HTTPHandler().ServeHTTP(resp, req)
+			if resp.Code != http.StatusBadRequest {
+				t.Errorf("wrong status\nwant %d\ngot  %d", http.StatusBadRequest, resp.Code)
+			}
+			if read := size - body.Len(); read > test.maxRead {
+				t.Errorf("read %d bytes of a body that is too long, want at most %d", read, test.maxRead)
+			}
+		})
+	}
 }
 
 func TestServerClientSignedUploadBucketCNAME(t *testing.T) {

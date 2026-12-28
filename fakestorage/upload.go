@@ -456,8 +456,43 @@ func (s notImplementedSeeker) Seek(offset int64, whence int) (int64, error) {
 	return 0, errors.New("not implemented")
 }
 
+// checkContentLengthRange returns an error when the size of the body is
+// outside the x-goog-content-length-range header. A body that does not declare
+// its size is read to find it, up to one byte past the maximum, and replaced
+// with what was read.
+func checkContentLengthRange(r *http.Request) error {
+	header := r.Header.Get("X-Goog-Content-Length-Range")
+	if header == "" {
+		return nil
+	}
+	low, high, _ := strings.Cut(header, ",")
+	// 63 bits, so that both fit an int64.
+	minimum, minErr := strconv.ParseUint(low, 10, 63)
+	maximum, maxErr := strconv.ParseUint(high, 10, 63)
+	if minErr != nil || maxErr != nil {
+		return fmt.Errorf("invalid x-goog-content-length-range: %q", header)
+	}
+
+	size := r.ContentLength
+	if size <= 0 {
+		content, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, int64(maximum)))
+		if err != nil {
+			return fmt.Errorf("failed to read a body in the x-goog-content-length-range %q: %w", header, err)
+		}
+		size = int64(len(content))
+		r.Body = io.NopCloser(bytes.NewReader(content))
+	}
+	if size < int64(minimum) || size > int64(maximum) {
+		return fmt.Errorf("content length %d is outside the x-goog-content-length-range %q", size, header)
+	}
+	return nil
+}
+
 func (s *Server) signedUpload(bucketName string, r *http.Request) jsonResponse {
 	defer r.Body.Close()
+	if err := checkContentLengthRange(r); err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
 	name := unescapeMuxVars(mux.Vars(r))["objectName"]
 	predefinedACL := r.URL.Query().Get("predefinedAcl")
 	contentEncoding := r.URL.Query().Get("contentEncoding")
