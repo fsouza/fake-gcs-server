@@ -476,6 +476,15 @@ func (s *Server) signedUpload(bucketName string, r *http.Request) jsonResponse {
 		}
 	}
 
+	// The XML API takes the preconditions of an upload as these two headers.
+	conditions, err := parsePreconditions(url.Values{
+		"ifGenerationMatch":     r.Header.Values("X-Goog-If-Generation-Match"),
+		"ifMetagenerationMatch": r.Header.Values("X-Goog-If-Metageneration-Match"),
+	}, "")
+	if err != nil {
+		return jsonResponse{status: http.StatusBadRequest, errorMessage: err.Error()}
+	}
+
 	obj := StreamingObject{
 		ObjectAttrs: ObjectAttrs{
 			BucketName:         bucketName,
@@ -491,7 +500,7 @@ func (s *Server) signedUpload(bucketName string, r *http.Request) jsonResponse {
 		},
 		Content: notImplementedSeeker{r.Body},
 	}
-	obj, err := s.createObject(obj, backend.NoConditions{})
+	obj, err = s.createObject(obj, conditions)
 	if err != nil {
 		return errToJsonResponse(err)
 	}
