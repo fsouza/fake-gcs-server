@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/storage"
@@ -227,6 +229,82 @@ func TestServerObjectComposePreconditions(t *testing.T) {
 				t.Errorf("destination was not composed though its precondition held: %v", err)
 			}
 		})
+	})
+}
+
+func TestServerSignedUploadPreconditions(t *testing.T) {
+	runServersTest(t, runServersOptions{enableFSBackend: true}, func(t *testing.T, server *Server) {
+		const bucketName = "some-bucket"
+		const seeded = "some content"
+		const uploaded = "new content"
+		server.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
+		current := func(generation int64) string { return strconv.FormatInt(generation, 10) }
+		other := func(generation int64) string { return strconv.FormatInt(generation+1, 10) }
+		literal := func(value string) func(int64) string {
+			return func(int64) string { return value }
+		}
+
+		for _, test := range []struct {
+			name       string
+			exists     bool
+			header     string
+			value      func(generation int64) string
+			wantStatus int
+		}{
+			{"no header, new object", false, "", nil, http.StatusOK},
+			{"no header, existing object", true, "", nil, http.StatusOK},
+			{"generation zero, new object", false, "x-goog-if-generation-match", literal("0"), http.StatusOK},
+			{"generation zero, existing object", true, "x-goog-if-generation-match", literal("0"), http.StatusPreconditionFailed},
+			{"generation that matches", true, "x-goog-if-generation-match", current, http.StatusOK},
+			{"generation that does not match", true, "x-goog-if-generation-match", other, http.StatusPreconditionFailed},
+			{"generation, new object", false, "x-goog-if-generation-match", literal("1"), http.StatusPreconditionFailed},
+			{"invalid generation, new object", false, "x-goog-if-generation-match", literal("notanumber"), http.StatusBadRequest},
+			{"invalid generation, existing object", true, "x-goog-if-generation-match", literal("notanumber"), http.StatusBadRequest},
+			{"metageneration that matches", true, "x-goog-if-metageneration-match", literal("1"), http.StatusOK},
+			{"metageneration that does not match", true, "x-goog-if-metageneration-match", literal("2"), http.StatusPreconditionFailed},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				objectName := strings.ReplaceAll(test.name, " ", "-")
+				var generation int64
+				if test.exists {
+					_, generation = seedObject(t, server, bucketName, objectName)
+				}
+				url := server.PublicURL() + "/" + bucketName + "/" + objectName + "?X-Goog-Algorithm=GOOG4-RSA-SHA256"
+				req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(uploaded))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.header != "" {
+					req.Header.Set(test.header, test.value(generation))
+				}
+				resp, err := server.HTTPClient().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != test.wantStatus {
+					t.Errorf("wrong status\nwant %d\ngot  %d", test.wantStatus, resp.StatusCode)
+				}
+
+				obj, err := server.GetObject(bucketName, objectName)
+				if test.wantStatus != http.StatusOK && !test.exists {
+					if err == nil {
+						t.Errorf("a refused upload stored %q", obj.Content)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := uploaded
+				if test.wantStatus != http.StatusOK {
+					want = seeded
+				}
+				if string(obj.Content) != want {
+					t.Errorf("wrong content\nwant %q\ngot  %q", want, obj.Content)
+				}
+			})
+		}
 	})
 }
 
