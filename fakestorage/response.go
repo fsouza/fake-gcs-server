@@ -7,6 +7,7 @@ package fakestorage
 import (
 	"fmt"
 	"net/url"
+	"reflect"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -27,6 +28,7 @@ type listResponse struct {
 	Items         []any    `json:"items,omitempty"`
 	Prefixes      []string `json:"prefixes,omitempty"`
 	NextPageToken string   `json:"nextPageToken,omitempty"`
+	itemsType     reflect.Type
 }
 
 func newListBucketsResponse(buckets []backend.Bucket, location string, externalURL string, nextPageToken string) listResponse {
@@ -34,6 +36,7 @@ func newListBucketsResponse(buckets []backend.Bucket, location string, externalU
 		Kind:          "storage#buckets",
 		Items:         make([]any, len(buckets)),
 		NextPageToken: nextPageToken,
+		itemsType:     reflect.TypeOf(bucketResponse{}),
 	}
 	for i, bucket := range buckets {
 		resp.Items[i] = newBucketResponse(bucket, location, externalURL)
@@ -109,6 +112,7 @@ func newListObjectsResponse(response ListResponse, externalURL string) listRespo
 		Items:         make([]any, len(response.Objects)),
 		Prefixes:      response.Prefixes,
 		NextPageToken: response.NextPageToken,
+		itemsType:     reflect.TypeOf(objectResponse{}),
 	}
 	for i, obj := range response.Objects {
 		resp.Items[i] = newObjectResponse(obj, externalURL)
