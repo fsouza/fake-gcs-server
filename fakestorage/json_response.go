@@ -3,6 +3,7 @@ package fakestorage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"syscall"
@@ -35,6 +36,17 @@ func jsonToHTTPHandler(h jsonHandler) http.HandlerFunc {
 			data = newErrorResponse(status, resp.getErrorMessage(status), resp.getErrorList(status))
 		} else {
 			data = resp.data
+			if fields := r.URL.Query().Get("fields"); fields != "" {
+				filtered, err := applyFieldSelection(data, fields)
+				if err != nil {
+					status = http.StatusBadRequest
+					resp.status = status
+					resp.errorMessage = fmt.Sprintf("Invalid field selection %s", fields)
+					data = newErrorResponse(status, resp.getErrorMessage(status), resp.getErrorList(status))
+				} else {
+					data = filtered
+				}
+			}
 		}
 
 		w.WriteHeader(status)
